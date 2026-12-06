@@ -1,0 +1,59 @@
+name = "kalshi-sports-auto"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+
+# every minute: resting maker orders are finished, settlements fetched; sportsbook odds are cached
+# (ODDS_REFRESH_SECONDS) so this does NOT spend an Odds API credit every minute.
+[triggers]
+crons = ["* * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "kalshi-sports-auto"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"   # wrangler d1 create kalshi-sports-auto
+
+[vars]
+# ---- safety switches (paper mode is ON until you turn it off) ----
+SPORTS_PAPER_MODE = "true"
+SPORTS_TRADING_ENABLED = "true"
+# SPORTS_LIVE_ACK = "I_UNDERSTAND_LIVE_KALSHI_ORDERS"   # required (plus PAPER_MODE=false) for real orders
+
+# ---- which sports: <the-odds-api sport key>:<Kalshi series ticker>, comma separated ----
+SPORTS_MAP = "americanfootball_nfl:KXNFLGAME,basketball_nba:KXNBAGAME,icehockey_nhl:KXNHLGAME"
+
+# ---- strategy gates (same meaning as the BTC live bot) ----
+SPORTS_MIN_PROBABILITY = "0.60"
+SPORTS_MIN_EDGE = "0.02"
+SPORTS_MAX_PRICE_CENTS = "90"
+SPORTS_MAX_DISAGREEMENT = "0.08"
+SPORTS_MAX_SLIPPAGE_CENTS = "1"
+SPORTS_PROB_HAIRCUT = "0.005"
+SPORTS_MAX_BOOK_DISPERSION = "0.03"
+SPORTS_MIN_BOOKS = "3"
+SPORTS_SHARP_BOOKS = "pinnacle,betfair_ex_eu,circasports,lowvig"
+SPORTS_SHARP_WEIGHT = "3"
+SPORTS_MIN_MINUTES_TO_START = "10"
+SPORTS_MAX_HOURS_TO_START = "8"
+
+# ---- sizing & risk ----
+SPORTS_ORDER_CONTRACTS = "5"
+SPORTS_LADDER = ""
+SPORTS_DAILY_MAX_COST_DOLLARS = "25"
+SPORTS_DAILY_LOSS_LIMIT_DOLLARS = "10"
+SPORTS_MAX_TOTAL_LOSS_DOLLARS = "75"
+SPORTS_CASH_RESERVE_DOLLARS = "5"
+SPORTS_MAX_ORDERS_PER_RUN = "2"
+SPORTS_MAX_OPEN_POSITIONS = "6"
+
+# ---- execution ----
+SPORTS_MAKER_FIRST = "true"
+SPORTS_MAKER_WAIT_SECONDS = "240"
+SPORTS_MAKER_IMPROVE_CENTS = "1"
+
+# ---- odds feed ----
+ODDS_REGIONS = "us,eu"
+ODDS_REFRESH_SECONDS = "900"
+ODDS_MAX_AGE_SECONDS = "1200"
+
+# Secrets (wrangler secret put ...): ODDS_API_KEY, ADMIN_TOKEN,
+# KALSHI_LIVE_KEY_ID, KALSHI_LIVE_PRIVATE_KEY (live mode only), NTFY_TOPIC (optional alerts)

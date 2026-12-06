@@ -1,0 +1,12 @@
+{
+  "name": "kalshi-sports-auto",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Kalshi sports auto-trader: the BTC Pulse live strategy (fair value vs Kalshi ask, edge/disagreement gates, maker-first execution, loss guards) driven by de-vigged sportsbook consensus.",
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "dev": "wrangler dev --test-scheduled",
+    "deploy": "wrangler deploy"
+  }
+}

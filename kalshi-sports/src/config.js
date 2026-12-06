@@ -1,0 +1,78 @@
+import { clamp, numberOr } from "./util.js";
+
+export const LIVE_ACK = "I_UNDERSTAND_LIVE_KALSHI_ORDERS";
+
+export function parseSportsMap(value) {
+  // "americanfootball_nfl:KXNFLGAME,basketball_nba:KXNBAGAME" -> [{ oddsKey, series }]
+  return String(value || "")
+    .split(",")
+    .map((pair) => pair.trim())
+    .filter(Boolean)
+    .map((pair) => {
+      const [oddsKey, series] = pair.split(":").map((v) => (v || "").trim());
+      return { oddsKey, series: series.toUpperCase() };
+    })
+    .filter((s) => s.oddsKey && s.series);
+}
+
+export function configFromEnv(env) {
+  const sports = parseSportsMap(env.SPORTS_MAP || "americanfootball_nfl:KXNFLGAME,basketball_nba:KXNBAGAME,icehockey_nhl:KXNHLGAME");
+  if (!sports.length) throw new Error("SPORTS_MAP has no valid <odds_key>:<KALSHI_SERIES> pairs");
+  const paper = String(env.SPORTS_PAPER_MODE ?? "true").toLowerCase() !== "false";
+  return {
+    enabled: String(env.SPORTS_TRADING_ENABLED || "").toLowerCase() === "true",
+    paper,
+    acknowledged: env.SPORTS_LIVE_ACK === LIVE_ACK,
+    keyId: String(env.KALSHI_LIVE_KEY_ID || "").trim(),
+    privateKey: String(env.KALSHI_LIVE_PRIVATE_KEY || ""),
+    oddsApiKey: String(env.ODDS_API_KEY || "").trim(),
+    sports,
+
+    // --- strategy gates (BTC live bot equivalents) ---
+    minProbability: clamp(numberOr(env.SPORTS_MIN_PROBABILITY, 0.6), 0.5, 0.99),
+    minEdge: clamp(numberOr(env.SPORTS_MIN_EDGE, 0.02), 0, 0.5),
+    maxPriceCents: clamp(Math.floor(numberOr(env.SPORTS_MAX_PRICE_CENTS, 90)), 1, 99),
+    maxSlippageCents: clamp(Math.floor(numberOr(env.SPORTS_MAX_SLIPPAGE_CENTS, 1)), 0, 20),
+    // fair value minus ask above this = "too good to be true" (stale odds, bad team match, injury news): skip
+    maxDisagreement: clamp(numberOr(env.SPORTS_MAX_DISAGREEMENT, 0.08), 0.01, 1),
+    // subtracted from the consensus probability, the sports stand-in for btc-pulse's calibration correction
+    probHaircut: clamp(numberOr(env.SPORTS_PROB_HAIRCUT, 0.005), 0, 0.1),
+    // the sports stand-in for the BTC volatility-spike filter: books disagreeing = information in flux
+    maxBookDispersion: clamp(numberOr(env.SPORTS_MAX_BOOK_DISPERSION, 0.03), 0.001, 0.5),
+    minBooks: clamp(Math.floor(numberOr(env.SPORTS_MIN_BOOKS, 3)), 1, 50),
+    sharpBooks: String(env.SPORTS_SHARP_BOOKS ?? "pinnacle,betfair_ex_eu,circasports,lowvig").split(",").map((v) => v.trim()).filter(Boolean),
+    sharpWeight: clamp(numberOr(env.SPORTS_SHARP_WEIGHT, 3), 1, 20),
+    // trading window, the stand-in for BTC's minute :10-:49 window: pregame only
+    minMinutesToStart: clamp(numberOr(env.SPORTS_MIN_MINUTES_TO_START, 10), 1, 600),
+    maxHoursToStart: clamp(numberOr(env.SPORTS_MAX_HOURS_TO_START, 8), 0.25, 168),
+    feeRate: clamp(numberOr(env.SPORTS_FEE_RATE, 0.07), 0, 0.2),
+
+    // --- sizing & risk ---
+    contracts: Math.max(1, Math.floor(numberOr(env.SPORTS_ORDER_CONTRACTS, 5))),
+    ladder: String(env.SPORTS_LADDER || "").split(",").map((v) => Math.floor(Number(v.trim()))).filter((v) => Number.isFinite(v) && v >= 1),
+    dailyMaxCostDollars: clamp(numberOr(env.SPORTS_DAILY_MAX_COST_DOLLARS, 25), 1, 1e6),
+    dailyLossLimitDollars: clamp(numberOr(env.SPORTS_DAILY_LOSS_LIMIT_DOLLARS, 10), 0, 1e6),
+    maxTotalLossDollars: clamp(numberOr(env.SPORTS_MAX_TOTAL_LOSS_DOLLARS, 75), 0, 1e7),
+    cashReserveDollars: clamp(numberOr(env.SPORTS_CASH_RESERVE_DOLLARS, 5), 0, 1e6),
+    maxOrdersPerRun: clamp(Math.floor(numberOr(env.SPORTS_MAX_ORDERS_PER_RUN, 2)), 1, 10),
+    maxOpenPositions: clamp(Math.floor(numberOr(env.SPORTS_MAX_OPEN_POSITIONS, 6)), 1, 100),
+    paperBankrollDollars: clamp(numberOr(env.SPORTS_PAPER_BANKROLL_DOLLARS, 200), 1, 1e7),
+
+    // --- execution ---
+    makerFirst: String(env.SPORTS_MAKER_FIRST ?? "true").toLowerCase() !== "false",
+    makerWaitSeconds: clamp(Math.floor(numberOr(env.SPORTS_MAKER_WAIT_SECONDS, 240)), 30, 1800),
+    makerImproveCents: clamp(Math.floor(numberOr(env.SPORTS_MAKER_IMPROVE_CENTS, 1)), 0, 5),
+    minSecondsToClose: clamp(Math.floor(numberOr(env.SPORTS_MIN_SECONDS_TO_CLOSE, 120)), 15, 3600),
+
+    // --- odds feed ---
+    oddsRegions: String(env.ODDS_REGIONS || "us,eu"),
+    oddsRefreshSeconds: clamp(Math.floor(numberOr(env.ODDS_REFRESH_SECONDS, 900)), 60, 86400),
+    oddsMaxAgeSeconds: clamp(Math.floor(numberOr(env.ODDS_MAX_AGE_SECONDS, 1200)), 60, 86400),
+    alertMinContracts: Math.max(1, Math.floor(numberOr(env.SPORTS_ALERT_MIN_CONTRACTS, 1)))
+  };
+}
+
+// Real orders only when every switch agrees; anything less runs as paper.
+export function liveOrdersAllowed(config) {
+  return config.enabled && !config.paper && config.acknowledged && Boolean(config.keyId && config.privateKey);
+}

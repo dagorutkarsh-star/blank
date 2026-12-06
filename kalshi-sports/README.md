@@ -1,0 +1,77 @@
+# kalshi-sports-auto
+
+The **BTC Pulse live strategy** (`btc-pulse-live-auto`), ported to **Kalshi sports game-winner markets**.
+It runs as a Cloudflare Worker with a D1 database and a cron job every minute, the same setup as the BTC bot.
+
+**It starts in PAPER mode.** It reads real Kalshi order books and real sportsbook odds, but its fills are simulated. It sends no orders until you switch every live setting on (see [Going live](#going-live)).
+
+## How the strategy maps over
+
+| BTC live bot | Sports bot |
+|---|---|
+| Fair value = lognormal model on the Coinbase price, 300-min σ + btc-pulse calibration | Fair value = **de-vigged sportsbook consensus**: each book's margin removed, sharp books (Pinnacle, Betfair, Circa, LowVig) weighted 3× |
+| Calibration correction | `SPORTS_PROB_HAIRCUT` (default 0.5¢) subtracted from fair value |
+| `p ≥ 0.60`, `ask ≤ 90¢`, `edge after fee ≥ 2¢` | Same gates (`SPORTS_MIN_PROBABILITY`, `SPORTS_MAX_PRICE_CENTS`, `SPORTS_MIN_EDGE`) |
+| Max disagreement 10¢ ("too good to be true") | `SPORTS_MAX_DISAGREEMENT` 8¢. A bigger gap usually means stale odds, breaking news or a bad team match |
+| Volatility-spike filter (30-min σ / 300-min σ) | **Book-dispersion filter**: skip when books disagree (std > 3¢) or fewer than 3 fresh books |
+| Trade window: minute :10–:49 of the hour | Pregame window: 8 h to 10 min before the start |
+| One trade per hour (event) | One trade per game (event) |
+| Maker-first post-only bid, then IOC at the ask, capped by the approved price and checked against depth | Same, plus it won't chase at the ask once the game is about to start |
+| Ladder sizing, daily cost cap, cash reserve, daily and total loss stops | Same (the ladder waits for the previous filled trade to settle, because games overlap) |
+| Skipped trades get a hypothetical P/L | Same (`would_pnl_dollars`) |
+
+Each minute the bot does this:
+1. Gets odds for each sport. The result is cached for `ODDS_REFRESH_SECONDS`, because each call costs Odds API credits.
+2. Lists that sport's open Kalshi markets.
+3. Matches each Kalshi game to a sportsbook game. The team labels ("New York R", "Boise St.", "Miami (FL)") must map to exactly one team, and the game date must be within one day of the ticker date. Anything ambiguous is dropped.
+4. Reads the order books of games inside the trade window.
+5. Applies the gates above and keeps the best side (YES or NO) of each game.
+6. Executes, best edge first, up to `SPORTS_MAX_ORDERS_PER_RUN` trades.
+
+After each run it settles finished games.
+
+## Setup
+
+```bash
+cd kalshi-sports
+npm install -g wrangler
+wrangler d1 create kalshi-sports-auto          # paste the id into wrangler.toml
+wrangler secret put ODDS_API_KEY               # https://the-odds-api.com
+wrangler secret put ADMIN_TOKEN                # any long random string
+wrangler deploy
+```
+
+Check it:
+
+```bash
+curl -H "Authorization: Bearer $ADMIN_TOKEN" https://kalshi-sports-auto.<you>.workers.dev/scan     # what qualifies right now
+curl -H "Authorization: Bearer $ADMIN_TOKEN" https://kalshi-sports-auto.<you>.workers.dev/status   # paper/live P&L, last run, recent trades
+```
+
+**Odds API budget:** each refresh costs `regions × 1` credits per sport. The defaults (2 regions, 3 sports, every 15 min) use about 17k credits/month, so you need a paid plan. On the free 500 credits/month, set `ODDS_REGIONS=eu` (Pinnacle is in `eu`), use 1 sport and `ODDS_REFRESH_SECONDS=7200` (about 360 credits/month).
+
+Sports are configured in `SPORTS_MAP` as `<odds-api sport key>:<Kalshi series>` pairs. These pairs have been checked against live Kalshi markets: `americanfootball_nfl:KXNFLGAME`, `basketball_nba:KXNBAGAME`, `icehockey_nhl:KXNHLGAME`, `americanfootball_ncaaf:KXNCAAFGAME`. `KXMLBGAME` is out of season (no open markets right now).
+
+## Going live
+
+Live orders need **all** of these settings:
+- `SPORTS_PAPER_MODE = "false"`
+- `SPORTS_LIVE_ACK = "I_UNDERSTAND_LIVE_KALSHI_ORDERS"`
+- `wrangler secret put KALSHI_LIVE_KEY_ID` and `wrangler secret put KALSHI_LIVE_PRIVATE_KEY`
+
+If paper mode is off but anything else is missing, the bot reports `LOCKED` and does not trade. Paper and live trades are tracked separately (`paper` column), and so are the loss guards.
+
+Suggested path: run in paper mode for at least a few hundred settled trades, then compare paper P/L against `skipped_would_pnl` on `/status`. Go live only if the edge holds after fees.
+
+## Honest caveats
+
+- **Sports markets are harder than the BTC hourly markets.** The BTC bot's edge comes from a volatility model that Kalshi's book lags behind. Here the reference is the same public sportsbook odds that Kalshi market makers also watch, so expect fewer and smaller edges. Most of them will show up around line moves.
+- **Pregame only.** In-game odds move faster than a 1-minute cron plus a 15-minute odds cache can follow.
+- **Team matching** is strict and covered by tests, but check `/scan` → `unmatched` when you add a new league.
+- **Ladder sizing** (martingale-style) is off by default (`SPORTS_LADDER=""`, flat 5 contracts). With overlapping games a losing streak can stack up quickly.
+
+## Tests
+
+```bash
+npm test     # Node 22+, no dependencies; includes a full paper run against mocked Kalshi + Odds APIs
+```

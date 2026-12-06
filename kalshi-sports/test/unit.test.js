@@ -1,0 +1,135 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { configFromEnv, liveOrdersAllowed } from "../src/config.js";
+import { consensus, devig } from "../src/odds.js";
+import { eventDateUtc, labelMatchesTeam, matchEvents, outcomeForLabel } from "../src/match.js";
+import { pickTradeForEvent } from "../src/strategy.js";
+import { nextLadderStep } from "../src/settle.js";
+import { parseBook, availableAtOrBelow } from "../src/kalshi.js";
+import { oddsGame } from "./helpers.js";
+
+const NOW = Date.parse("2026-12-07T15:00:00Z");
+const START = "2026-12-07T18:00:00Z";
+const config = configFromEnv({ SPORTS_TRADING_ENABLED: "true" });
+
+test("config defaults to paper and refuses live without every switch", () => {
+  assert.equal(config.paper, true);
+  assert.equal(liveOrdersAllowed(config), false);
+  const live = configFromEnv({ SPORTS_TRADING_ENABLED: "true", SPORTS_PAPER_MODE: "false", KALSHI_LIVE_KEY_ID: "k", KALSHI_LIVE_PRIVATE_KEY: "x" });
+  assert.equal(liveOrdersAllowed(live), false, "no ACK -> no live orders");
+  assert.equal(liveOrdersAllowed({ ...live, acknowledged: true }), true);
+});
+
+test("devig removes the margin", () => {
+  const p = devig([{ name: "A", price: 1.5 }, { name: "B", price: 2.6 }]);
+  assert.ok(Math.abs(p.A + p.B - 1) < 1e-12);
+  assert.ok(p.A > 0.62 && p.A < 0.64);
+  assert.equal(devig([{ name: "A", price: 1.01 }, { name: "B", price: 1.01 }]), null, "absurd overround rejected");
+});
+
+test("consensus weights sharp books and drops stale lines", () => {
+  const g = oddsGame({ home: "Buffalo Bills", away: "Kansas City Chiefs", pHome: 0.7, start: START, updated: new Date(NOW - 60e3).toISOString() });
+  g.bookmakers[0].markets[0].outcomes = [{ name: "Buffalo Bills", price: 1.35 }, { name: "Kansas City Chiefs", price: 3.6 }]; // pinnacle ~0.727
+  g.bookmakers.push({ key: "stalebook", last_update: "2026-12-01T00:00:00Z", markets: [{ key: "h2h", last_update: "2026-12-01T00:00:00Z",
+    outcomes: [{ name: "Buffalo Bills", price: 3 }, { name: "Kansas City Chiefs", price: 1.4 }] }] });
+  const c = consensus(g, config, NOW);
+  assert.equal(c.books, 4);
+  assert.deepEqual(c.sharpBooks, ["pinnacle"]);
+  assert.ok(c.probs["Buffalo Bills"] > 0.7 && c.probs["Buffalo Bills"] < 0.727);
+});
+
+test("team label matching", () => {
+  assert.ok(labelMatchesTeam("Kansas City", "Kansas City Chiefs"));
+  assert.ok(labelMatchesTeam("KC", "Kansas City Chiefs"));
+  assert.ok(labelMatchesTeam("New York G", "New York Giants"));
+  assert.ok(!labelMatchesTeam("New York G", "New York Jets"));
+  assert.ok(labelMatchesTeam("LA Lakers", "Los Angeles Lakers"));
+  assert.equal(outcomeForLabel("Los Angeles", ["Los Angeles Rams", "Los Angeles Chargers"]), null, "ambiguous -> no match");
+  assert.equal(outcomeForLabel("Tie", ["Arsenal", "Chelsea", "Draw"]), "Draw");
+  assert.equal(eventDateUtc("KXNFLGAME-26DEC07KCBUF"), Date.UTC(2026, 11, 7));
+});
+
+test("matchEvents pairs Kalshi markets with the right game only", () => {
+  const games = [
+    oddsGame({ home: "Buffalo Bills", away: "Kansas City Chiefs", pHome: 0.6, start: START, updated: START }),
+    oddsGame({ home: "New York Jets", away: "Miami Dolphins", pHome: 0.5, start: START, updated: START })
+  ];
+  const markets = [
+    { event_ticker: "KXNFLGAME-26DEC07KCBUF", ticker: "KXNFLGAME-26DEC07KCBUF-KC", yes_sub_title: "Kansas City", status: "active" },
+    { event_ticker: "KXNFLGAME-26DEC07KCBUF", ticker: "KXNFLGAME-26DEC07KCBUF-BUF", yes_sub_title: "Buffalo", status: "active" },
+    { event_ticker: "KXNFLGAME-26DEC14KCBUF", ticker: "KXNFLGAME-26DEC14KCBUF-KC", yes_sub_title: "Kansas City", status: "active" }, // wrong date
+    { event_ticker: "KXNFLGAME-26DEC07NYGDAL", ticker: "KXNFLGAME-26DEC07NYGDAL-NYG", yes_sub_title: "New York G", status: "active" }
+  ];
+  const { matched, unmatched } = matchEvents(markets, games);
+  assert.equal(matched.length, 1);
+  assert.equal(matched[0].game.home_team, "Buffalo Bills");
+  assert.deepEqual(matched[0].markets.map((m) => m.outcomeName), ["Kansas City Chiefs", "Buffalo Bills"]);
+  assert.equal(unmatched.length, 2);
+});
+
+function scenario(pHome, buffAsk, { books, updated = new Date(NOW - 60e3).toISOString() } = {}) {
+  const game = oddsGame({ home: "Buffalo Bills", away: "Kansas City Chiefs", pHome, start: START, updated, ...(books ? { books } : {}) });
+  const matched = { event: "KXNFLGAME-26DEC07KCBUF", game, markets: [
+    { market: { ticker: "KXNFLGAME-26DEC07KCBUF-BUF" }, outcomeName: "Buffalo Bills" },
+    { market: { ticker: "KXNFLGAME-26DEC07KCBUF-KC" }, outcomeName: "Kansas City Chiefs" }
+  ] };
+  const book = (yesAsk) => parseBook({ orderbook_fp: { yes_dollars: [[(yesAsk - 0.02).toFixed(2), "50"]], no_dollars: [[(1 - yesAsk).toFixed(2), "50"]] } });
+  const quotes = { "KXNFLGAME-26DEC07KCBUF-BUF": book(buffAsk), "KXNFLGAME-26DEC07KCBUF-KC": book(+(1 - buffAsk + 0.02).toFixed(2)) };
+  return { matched, quotes };
+}
+
+test("pickTrade takes the edge and respects every gate", () => {
+  let { matched, quotes } = scenario(0.72, 0.66);
+  let r = pickTradeForEvent(matched, quotes, config, NOW);
+  assert.ok(r.best, JSON.stringify(r.rejected));
+  assert.equal(r.best.ticker, "KXNFLGAME-26DEC07KCBUF-BUF");
+  assert.equal(r.best.direction, "yes");
+  assert.ok(r.best.edge >= config.minEdge);
+
+  ({ matched, quotes } = scenario(0.72, 0.71)); // priced fairly -> no edge after fees
+  assert.equal(pickTradeForEvent(matched, quotes, config, NOW).best, null);
+
+  ({ matched, quotes } = scenario(0.80, 0.60)); // 20c "edge" is too good to be true
+  r = pickTradeForEvent(matched, quotes, config, NOW);
+  assert.equal(r.best, null);
+  assert.ok(r.rejected.bigDisagreement > 0);
+
+  ({ matched, quotes } = scenario(0.72, 0.66, { books: ["pinnacle", "draftkings"] })); // too few books
+  assert.equal(pickTradeForEvent(matched, quotes, config, NOW).rejected.fewBooks, 1);
+
+  ({ matched, quotes } = scenario(0.72, 0.66));
+  assert.equal(pickTradeForEvent(matched, quotes, config, Date.parse(START) - 5 * 6e4).rejected.outsideWindow, 1, "too close to kickoff");
+});
+
+test("books disagreeing blocks the trade (volatility gate)", () => {
+  const { matched, quotes } = scenario(0.72, 0.66);
+  matched.game.bookmakers[1].markets[0].outcomes = [{ name: "Buffalo Bills", price: 1.95 }, { name: "Kansas City Chiefs", price: 1.95 }];
+  const r = pickTradeForEvent(matched, quotes, config, NOW);
+  assert.equal(r.best, null);
+  assert.ok(r.rejected.booksDisagree > 0);
+});
+
+test("liquidity counts only levels at or below the approved price", () => {
+  const q = parseBook({ orderbook_fp: { yes_dollars: [], no_dollars: [["0.30", "10"], ["0.34", "5"]] } });
+  assert.equal(q.yesAsk, 0.66);
+  assert.equal(availableAtOrBelow(q, "yes", 0.66), 5);
+  assert.equal(availableAtOrBelow(q, "yes", 0.70), 15);
+});
+
+test("ladder steps like the BTC bot", () => {
+  const L = [5, 10, 20];
+  assert.equal(nextLadderStep(L, null).step, 0);
+  assert.equal(nextLadderStep(L, { ladder_step: 0, outcome_side: "yes", market_result: "no", ticker: "t" }).step, 1);
+  assert.equal(nextLadderStep(L, { ladder_step: 1, outcome_side: "yes", market_result: "yes", ticker: "t" }).step, 0);
+  assert.equal(nextLadderStep(L, { ladder_step: 2, outcome_side: "yes", market_result: "no", ticker: "t" }).step, 0);
+  assert.ok(nextLadderStep(L, { ladder_step: 0, outcome_side: "yes", market_result: null, ticker: "t" }).wait);
+});
+
+test("college names as Kalshi writes them", () => {
+  assert.ok(labelMatchesTeam("Boise St.", "Boise State Broncos"));
+  assert.ok(labelMatchesTeam("Miami (FL)", "Miami Hurricanes"));
+  assert.ok(!labelMatchesTeam("Miami (FL)", "Miami (OH) RedHawks"));
+  assert.ok(labelMatchesTeam("St. Louis", "St Louis Blues"));
+  assert.equal(outcomeForLabel("Texas", ["Texas Longhorns", "Texas Tech Red Raiders"]), null, "ambiguous inside one game -> skip");
+  assert.equal(outcomeForLabel("Texas", ["Texas Longhorns", "Boise State Broncos"]), "Texas Longhorns");
+});

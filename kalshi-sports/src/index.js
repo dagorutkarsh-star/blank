@@ -1,0 +1,154 @@
+// Kalshi sports auto-trader (Cloudflare Worker). Same strategy as btc-pulse-live-auto, with sportsbook consensus as fair value.
+import { configFromEnv, liveOrdersAllowed } from "./config.js";
+import { ORDERS, ensureSchema, loadState, saveState, updateOrder } from "./db.js";
+import { executeSignal, processResting } from "./execute.js";
+import { bookQuote, seriesMarkets } from "./kalshi.js";
+import { matchEvents } from "./match.js";
+import { oddsForSport } from "./odds.js";
+import { lossGuard, notify, settleOrders, sizeNextTrade } from "./settle.js";
+import { emptyRejections, eventsInWindow, pickTrades } from "./strategy.js";
+import { clean, iso } from "./util.js";
+
+const MAX_BOOKS_PER_RUN = 40; // order-book fetches per minute, across sports
+
+// Scan every configured sport: odds -> Kalshi markets -> match -> order books -> qualifying trades.
+export async function scan(env, config, now = Date.now()) {
+  const signals = [], sports = [];
+  const rejected = emptyRejections();
+  let booksLeft = MAX_BOOKS_PER_RUN;
+  for (const sport of config.sports) {
+    const report = { sport: sport.oddsKey, series: sport.series };
+    try {
+      const [{ games, fetchedAt, cached }, markets] = await Promise.all([oddsForSport(env, config, sport.oddsKey, now), seriesMarkets(sport.series)]);
+      const { matched, unmatched } = matchEvents(markets.filter((m) => ["active", "open"].includes(m.status)), games);
+      const inWindow = eventsInWindow(matched, config, now);
+      const tickers = inWindow.flatMap((e) => e.markets.map((x) => x.market.ticker)).slice(0, Math.max(0, booksLeft));
+      booksLeft -= tickers.length;
+      const books = await Promise.all(tickers.map((t) => bookQuote(t).catch(() => null)));
+      const quotes = Object.fromEntries(tickers.map((t, i) => [t, books[i]]).filter(([, q]) => q));
+      const picked = pickTrades(inWindow, quotes, config, now);
+      for (const [k, v] of Object.entries(picked.rejected)) rejected[k] += v;
+      signals.push(...picked.signals);
+      Object.assign(report, {
+        oddsFetchedAt: fetchedAt, oddsCached: cached, games: games.length, kalshiEvents: matched.length + unmatched.length,
+        matched: matched.length, inWindow: inWindow.length, qualified: picked.signals.length,
+        unmatched: unmatched.slice(0, 5)
+      });
+    } catch (error) {
+      report.error = clean(error.message);
+    }
+    sports.push(report);
+  }
+  signals.sort((a, b) => b.edge - a.edge);
+  return { signals, rejected, sports };
+}
+
+export async function runAutoTrading(env, now = Date.now()) {
+  await ensureSchema(env);
+  const config = configFromEnv(env);
+  if (!config.enabled) return { status: "DISABLED" };
+  if (!config.paper && !liveOrdersAllowed(config)) {
+    return { status: "LOCKED", reason: "SPORTS_PAPER_MODE=false needs SPORTS_LIVE_ACK, KALSHI_LIVE_KEY_ID and KALSHI_LIVE_PRIVATE_KEY" };
+  }
+  const mode = config.paper ? "PAPER" : "LIVE";
+  let resting = [];
+  if (!config.paper) {
+    try { resting = await processResting(env, config); } catch (error) { resting = [{ error: clean(error.message) }]; }
+  }
+  const guard = await lossGuard(env, config, now);
+  if (guard.halted) {
+    const halted = { evaluatedAt: iso(now), mode, result: `HALTED_${guard.halted}`, reason: guard.reason };
+    const prev = await loadState(env, "last_evaluation");
+    if (prev?.result !== halted.result) await notify(env, `Sports bot HALTED (${mode})`, guard.reason, "urgent");
+    await saveState(env, "last_evaluation", halted);
+    return { status: "HALTED", ...guard, resting };
+  }
+  const { signals, rejected, sports } = await scan(env, config, now);
+  const orders = [];
+  let attempted = 0;
+  for (const signal of signals) {
+    if (attempted >= config.maxOrdersPerRun) break;
+    const size = await sizeNextTrade(env, config);
+    if (size.wait) { orders.push({ captureId: signal.capture_id, status: "WAITING_FOR_LAST_RESULT", reason: size.reason }); break; }
+    const order = await executeSignal(env, { ...config, contracts: size.contracts }, signal, now);
+    if (order.status === "ALREADY_HANDLED") continue; // one trade per game; doesn't use up this run's slots
+    attempted += 1;
+    if (order.status !== "ALREADY_HANDLED" && size.step !== null) await updateOrder(env, signal.capture_id, { ladder_step: size.step });
+    orders.push({ ...order, edge: Math.round(signal.edge * 1e4) / 1e4, p: Math.round(signal.probability * 1e4) / 1e4, game: signal.game });
+    if (["FILLED", "PARTIAL_FILL", "RESTING"].includes(order.status) && size.contracts >= config.alertMinContracts) {
+      await notify(env, `${mode} ${order.status}: ${signal.direction.toUpperCase()} ${signal.team}`,
+        `${signal.game} | ${signal.ticker} ${signal.direction.toUpperCase()} x${size.contracts} ask ${signal.ask.toFixed(2)} fair ${signal.probability.toFixed(3)} edge ${signal.edge.toFixed(3)} (${signal.books} books)`);
+    }
+  }
+  const evaluation = {
+    evaluatedAt: iso(now), mode, result: signals.length ? "QUALIFIED" : "NO_QUALIFYING_MARKET", rejected, sports,
+    candidates: signals.slice(0, 10).map((s) => ({ game: s.game, ticker: s.ticker, side: s.direction, team: s.team, p: +s.probability.toFixed(4), ask: s.ask, edge: +s.edge.toFixed(4), books: s.books })),
+    orders
+  };
+  await saveState(env, "last_evaluation", evaluation);
+  return { status: "READY", ...evaluation, resting };
+}
+
+async function statusReport(env) {
+  await ensureSchema(env);
+  const config = configFromEnv(env);
+  const summary = async (paper) => env.DB.prepare(`SELECT COUNT(*) AS trades,
+      SUM(CASE WHEN realized_pnl_dollars IS NOT NULL THEN 1 ELSE 0 END) AS settled,
+      SUM(CASE WHEN realized_pnl_dollars > 0 THEN 1 ELSE 0 END) AS wins,
+      ROUND(COALESCE(SUM(realized_pnl_dollars),0),2) AS pnl,
+      ROUND(COALESCE(SUM(would_pnl_dollars),0),2) AS skipped_would_pnl
+    FROM ${ORDERS} WHERE paper=? AND status IN ('FILLED','PARTIAL_FILL','SKIPPED','NO_FILL')`).bind(paper).first();
+  const { results: recent = [] } = await env.DB.prepare(`SELECT capture_id,paper,game,team,ticker,outcome_side,contracts,fill_count,
+      average_fill_price_dollars,signal_probability,signal_edge,status,error,market_result,realized_pnl_dollars,would_pnl_dollars,created_at
+    FROM ${ORDERS} ORDER BY created_at DESC LIMIT 25`).all();
+  return {
+    mode: !config.enabled ? "DISABLED" : config.paper ? "PAPER" : liveOrdersAllowed(config) ? "LIVE" : "LOCKED",
+    paper: await summary(1), live: await summary(0),
+    guard: await lossGuard(env, config),
+    lastEvaluation: await loadState(env, "last_evaluation"),
+    recent
+  };
+}
+
+async function authorized(request, env) {
+  const expected = String(env.ADMIN_TOKEN || "");
+  const supplied = (request.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "");
+  if (!expected || !supplied) return false;
+  const enc = new TextEncoder();
+  const [a, b] = await Promise.all([crypto.subtle.digest("SHA-256", enc.encode(expected)), crypto.subtle.digest("SHA-256", enc.encode(supplied))]);
+  const x = new Uint8Array(a), y = new Uint8Array(b);
+  let diff = 0;
+  for (let i = 0; i < x.length; i += 1) diff |= x[i] ^ y[i];
+  return diff === 0;
+}
+
+const json = (body, status = 200) => Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname === "/") return json({ service: "kalshi-sports-auto", endpoints: ["GET /status", "GET /scan", "POST /run"], auth: "Authorization: Bearer <ADMIN_TOKEN>" });
+    if (!(await authorized(request, env))) return json({ error: "UNAUTHORIZED" }, 401);
+    try {
+      if (url.pathname === "/status" && request.method === "GET") return json(await statusReport(env));
+      if (url.pathname === "/scan" && request.method === "GET") {
+        // read-only: what would qualify right now (spends an Odds API call only when the cache is stale)
+        await ensureSchema(env);
+        return json(await scan(env, configFromEnv(env)));
+      }
+      if (url.pathname === "/run" && request.method === "POST") return json(await runAutoTrading(env));
+    } catch (error) {
+      return json({ error: clean(error.message) }, 500);
+    }
+    return json({ error: "NOT_FOUND" }, 404);
+  },
+  async scheduled(controller, env, ctx) {
+    ctx.waitUntil((async () => {
+      const now = controller.scheduledTime;
+      let summary, settled = [];
+      try { summary = await runAutoTrading(env, now); } catch (error) { summary = { status: "ERROR", error: clean(error.message) }; }
+      try { settled = await settleOrders(env, now); } catch (error) { settled = [{ error: clean(error.message) }]; }
+      console.log(JSON.stringify({ at: iso(now), status: summary.status, result: summary.result, orders: summary.orders, settled }));
+    })());
+  }
+};
