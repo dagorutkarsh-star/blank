@@ -52,6 +52,18 @@ SPORTS_CASH_RESERVE_DOLLARS = "5"
 SPORTS_MAX_ORDERS_PER_RUN = "3"
 SPORTS_MAX_OPEN_POSITIONS = "40"
 
+# ---- exits ----
+# take profit (active): value:m = sell when (pregame) the bid is m above sportsbook fair value ("the odds are great"),
+#   gain:s = sell once the bid has captured share s of the max gain, lock:x = sell when the bid reaches x
+SPORTS_EXITS_ENABLED = "true"
+SPORTS_TAKE_PROFIT = "value:0.03,gain:0.7,lock:0.96"
+# stop loss: "learn" = the exit lab tests stop rules on every settled trade and switches the best one on only when it beats
+#   no-stop over SPORTS_STOP_LEARN_MIN_TRADES trades with confidence; or fixed rules, e.g. "loss:0.4,doubt:0.05"
+SPORTS_STOP_LOSS = "learn"
+SPORTS_STOP_LEARN_MIN_TRADES = "40"
+SPORTS_STOP_LEARN_CONFIDENCE = "1.5"
+SPORTS_EXIT_MAX_SLIPPAGE_CENTS = "2"
+
 # ---- execution ----
 SPORTS_MAKER_FIRST = "true"
 SPORTS_MAKER_WAIT_SECONDS = "240"

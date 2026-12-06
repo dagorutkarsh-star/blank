@@ -6,6 +6,7 @@ import { bookQuote, seriesMarkets } from "./kalshi.js";
 import { matchEvents } from "./match.js";
 import { oddsForSport } from "./odds.js";
 import { lossGuard, notify, settleOrders, sizeNextTrade } from "./settle.js";
+import { exitLabReport, monitorPositions, runExitLab } from "./exits.js";
 import { emptyRejections, eventsInWindow, pickTrades } from "./strategy.js";
 import { clean, iso } from "./util.js";
 
@@ -29,7 +30,7 @@ export async function scan(env, config, now = Date.now()) {
       const held = await eventPositions(env, config.paper, inWindow.map((e) => e.event));
       const picked = pickTrades(inWindow, quotes, config, now, held);
       for (const [k, v] of Object.entries(picked.rejected)) rejected[k] += v;
-      signals.push(...picked.signals);
+      signals.push(...picked.signals.map((s) => ({ ...s, sport_key: sport.oddsKey })));
       Object.assign(report, {
         oddsFetchedAt: fetchedAt, oddsCached: cached, games: games.length, kalshiEvents: matched.length + unmatched.length,
         matched: matched.length, inWindow: inWindow.length, qualified: picked.signals.length,
@@ -56,13 +57,19 @@ export async function runAutoTrading(env, now = Date.now()) {
   if (!config.paper) {
     try { resting = await processResting(env, config); } catch (error) { resting = [{ error: clean(error.message) }]; }
   }
+  // exits run every minute, even when new trading is halted
+  let exits = [];
+  try { exits = await monitorPositions(env, config, now); } catch (error) { exits = [{ error: clean(error.message) }]; }
+  for (const x of exits.filter((e) => e.status === "EXITED" || e.status === "PARTIAL_EXIT")) {
+    await notify(env, `${mode} ${x.kind === "stop" ? "STOP LOSS" : "TAKE PROFIT"}: sold ${x.sold}`, `${x.game} at ${x.price} (${x.reason})${x.pnl !== undefined ? ` P/L ${x.pnl}` : ""}`);
+  }
   const guard = await lossGuard(env, config, now);
   if (guard.halted) {
     const halted = { evaluatedAt: iso(now), mode, result: `HALTED_${guard.halted}`, reason: guard.reason };
     const prev = await loadState(env, "last_evaluation");
     if (prev?.result !== halted.result) await notify(env, `Sports bot HALTED (${mode})`, guard.reason, "urgent");
     await saveState(env, "last_evaluation", halted);
-    return { status: "HALTED", ...guard, resting };
+    return { status: "HALTED", ...guard, resting, exits };
   }
   const { signals, rejected, sports } = await scan(env, config, now);
   const orders = [];
@@ -84,7 +91,7 @@ export async function runAutoTrading(env, now = Date.now()) {
   const evaluation = {
     evaluatedAt: iso(now), mode, result: signals.length ? "QUALIFIED" : "NO_QUALIFYING_MARKET", rejected, sports,
     candidates: signals.slice(0, 10).map((s) => ({ game: s.game, ticker: s.ticker, side: s.direction, team: s.team, p: +s.probability.toFixed(4), ask: s.ask, edge: +s.edge.toFixed(4), books: s.books })),
-    orders
+    orders, exits
   };
   await saveState(env, "last_evaluation", evaluation);
   return { status: "READY", ...evaluation, resting };
@@ -98,15 +105,19 @@ async function statusReport(env) {
       SUM(CASE WHEN realized_pnl_dollars > 0 THEN 1 ELSE 0 END) AS wins,
       ROUND(COALESCE(SUM(realized_pnl_dollars),0),2) AS pnl,
       ROUND(COALESCE(SUM(would_pnl_dollars),0),2) AS skipped_would_pnl
-    FROM ${ORDERS} WHERE paper=? AND status IN ('FILLED','PARTIAL_FILL','SKIPPED','NO_FILL')`).bind(paper).first();
+      , SUM(CASE WHEN status='EXITED' THEN 1 ELSE 0 END) AS exited
+      , ROUND(COALESCE(SUM(CASE WHEN status='EXITED' THEN realized_pnl_dollars - hold_pnl_dollars END),0),2) AS exits_vs_holding
+    FROM ${ORDERS} WHERE paper=? AND status IN ('FILLED','PARTIAL_FILL','EXITED','SKIPPED','NO_FILL')`).bind(paper).first();
   const { results: recent = [] } = await env.DB.prepare(`SELECT capture_id,paper,game,team,ticker,outcome_side,contracts,fill_count,
-      average_fill_price_dollars,signal_probability,signal_edge,status,error,market_result,realized_pnl_dollars,would_pnl_dollars,created_at
+      average_fill_price_dollars,signal_probability,signal_edge,status,error,exit_contracts,exit_price_dollars,exit_reason,market_result,
+      realized_pnl_dollars,hold_pnl_dollars,would_pnl_dollars,created_at
     FROM ${ORDERS} ORDER BY created_at DESC LIMIT 25`).all();
   return {
     mode: !config.enabled ? "DISABLED" : config.paper ? "PAPER" : liveOrdersAllowed(config) ? "LIVE" : "LOCKED",
     paper: await summary(1), live: await summary(0),
     guard: await lossGuard(env, config),
     lastEvaluation: await loadState(env, "last_evaluation"),
+    exits: await exitLabReport(env, config),
     recent
   };
 }
@@ -128,7 +139,7 @@ const json = (body, status = 200) => Response.json(body, { status, headers: { "C
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (url.pathname === "/") return json({ service: "kalshi-sports-auto", endpoints: ["GET /status", "GET /scan", "POST /run"], auth: "Authorization: Bearer <ADMIN_TOKEN>" });
+    if (url.pathname === "/") return json({ service: "kalshi-sports-auto", endpoints: ["GET /status", "GET /scan", "GET /exits", "POST /run"], auth: "Authorization: Bearer <ADMIN_TOKEN>" });
     if (!(await authorized(request, env))) return json({ error: "UNAUTHORIZED" }, 401);
     try {
       if (url.pathname === "/status" && request.method === "GET") return json(await statusReport(env));
@@ -138,6 +149,7 @@ export default {
         return json(await scan(env, configFromEnv(env)));
       }
       if (url.pathname === "/run" && request.method === "POST") return json(await runAutoTrading(env));
+      if (url.pathname === "/exits" && request.method === "GET") { await ensureSchema(env); return json(await exitLabReport(env, configFromEnv(env))); }
     } catch (error) {
       return json({ error: clean(error.message) }, 500);
     }
@@ -149,7 +161,9 @@ export default {
       let summary, settled = [];
       try { summary = await runAutoTrading(env, now); } catch (error) { summary = { status: "ERROR", error: clean(error.message) }; }
       try { settled = await settleOrders(env, now); } catch (error) { settled = [{ error: clean(error.message) }]; }
-      console.log(JSON.stringify({ at: iso(now), status: summary.status, result: summary.result, orders: summary.orders, settled }));
+      let lab = null;
+      try { lab = await runExitLab(env, configFromEnv(env)); } catch (error) { lab = { error: clean(error.message) }; }
+      console.log(JSON.stringify({ at: iso(now), status: summary.status, result: summary.result, orders: summary.orders, exits: summary.exits, settled, lab }));
     })());
   }
 };

@@ -49,8 +49,9 @@ export async function sizeNextTrade(env, config, signal) {
 // --- settlement: real (or paper) P/L for filled orders, hypothetical P/L for skipped ones ---
 export async function settleOrders(env, now = Date.now(), limit = 15) {
   const { results = [] } = await env.DB.prepare(`SELECT capture_id,ticker,outcome_side,fill_count,contracts,status,signal_price_dollars,
-      average_fill_price_dollars,live_outcome_price_dollars,average_fee_paid_dollars,error,start_time FROM ${ORDERS}
-    WHERE market_result IS NULL AND status IN ('FILLED','PARTIAL_FILL','SKIPPED','NO_FILL')
+      average_fill_price_dollars,live_outcome_price_dollars,average_fee_paid_dollars,error,start_time,
+      exit_contracts,exit_price_dollars,exit_fee_dollars,realized_pnl_dollars FROM ${ORDERS}
+    WHERE market_result IS NULL AND status IN ('FILLED','PARTIAL_FILL','EXITED','SKIPPED','NO_FILL')
       AND (start_time IS NULL OR start_time<?)
     ORDER BY created_at ASC LIMIT ?`).bind(iso(now), limit).all();
   const settled = [];
@@ -60,7 +61,11 @@ export async function settleOrders(env, now = Date.now(), limit = 15) {
       const result = String(market?.result || "").toLowerCase();
       if (result !== "yes" && result !== "no") {
         if (["finalized", "settled", "determined"].includes(String(market?.status)) && Date.parse(market.close_time) < now - 864e5) {
-          await updateOrder(env, order.capture_id, { market_result: "void", settled_at: iso(), realized_pnl_dollars: Number(order.fill_count) > 0 ? 0 : null });
+          // void: stakes are refunded, so only money already made or lost by selling counts
+          const sold = Number(order.exit_contracts || 0);
+          const voidPnl = order.status === "EXITED" ? Number(order.realized_pnl_dollars)
+            : Number(order.fill_count) > 0 ? Math.round((sold * (Number(order.exit_price_dollars || 0) - Number(order.average_fill_price_dollars || 0)) - Number(order.exit_fee_dollars || 0)) * 1e4) / 1e4 : null;
+          await updateOrder(env, order.capture_id, { market_result: "void", settled_at: iso(), realized_pnl_dollars: voidPnl });
         }
         continue;
       }
@@ -69,9 +74,18 @@ export async function settleOrders(env, now = Date.now(), limit = 15) {
       if (filled > 0) {
         const price = Number(order.average_fill_price_dollars ?? order.live_outcome_price_dollars);
         const fee = Number(order.average_fee_paid_dollars || 0);
-        const pnl = Math.round(filled * (payout - price - fee) * 1e4) / 1e4;
-        await updateOrder(env, order.capture_id, { market_result: result, settled_at: iso(), realized_pnl_dollars: pnl });
-        settled.push({ ticker: order.ticker, result, pnl });
+        const hold = Math.round(filled * (payout - price - fee) * 1e4) / 1e4; // what holding everything would have made
+        if (order.status === "EXITED") {
+          // P/L was booked when it was sold; record the hold result so exits can be judged against holding
+          await updateOrder(env, order.capture_id, { market_result: result, hold_pnl_dollars: hold });
+          settled.push({ ticker: order.ticker, result, pnl: Number(order.realized_pnl_dollars), hold, exited: true });
+          continue;
+        }
+        const soldC = Number(order.exit_contracts || 0);
+        const pnl = Math.round(((filled - soldC) * (payout - price - fee) + soldC * (Number(order.exit_price_dollars || 0) - price - fee)
+          - Number(order.exit_fee_dollars || 0)) * 1e4) / 1e4;
+        await updateOrder(env, order.capture_id, { market_result: result, settled_at: iso(), realized_pnl_dollars: pnl, hold_pnl_dollars: hold });
+        settled.push({ ticker: order.ticker, result, pnl, hold });
       } else {
         const m = /LIVE_PRICE_EXCEEDS_LIMIT:([0-9.]+)>/.exec(String(order.error || ""));
         const price = Number(m ? m[1] : order.live_outcome_price_dollars ?? order.signal_price_dollars);

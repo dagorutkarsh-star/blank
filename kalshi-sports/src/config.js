@@ -1,4 +1,5 @@
 import { clamp, numberOr } from "./util.js";
+import { parseRules } from "./exits.js";
 
 export const LIVE_ACK = "I_UNDERSTAND_LIVE_KALSHI_ORDERS";
 
@@ -64,6 +65,15 @@ export function configFromEnv(env) {
     maxOrdersPerRun: clamp(Math.floor(numberOr(env.SPORTS_MAX_ORDERS_PER_RUN, 3)), 1, 10),
     maxOpenPositions: clamp(Math.floor(numberOr(env.SPORTS_MAX_OPEN_POSITIONS, 40)), 1, 100),
     paperBankrollDollars: clamp(numberOr(env.SPORTS_PAPER_BANKROLL_DOLLARS, 5000), 1, 1e7),
+
+    // --- exits: take profit (active) + stop loss (learned by the exit lab, or fixed rules) ---
+    exitsEnabled: String(env.SPORTS_EXITS_ENABLED ?? "true").toLowerCase() !== "false",
+    takeRules: parseRules(env.SPORTS_TAKE_PROFIT ?? "value:0.03,gain:0.7,lock:0.96"),
+    stopMode: String(env.SPORTS_STOP_LOSS ?? "learn").trim().toLowerCase() === "learn" ? "learn" : "fixed",
+    stopRules: String(env.SPORTS_STOP_LOSS ?? "learn").trim().toLowerCase() === "learn" ? [] : parseRules(env.SPORTS_STOP_LOSS),
+    stopLearnMinTrades: clamp(Math.floor(numberOr(env.SPORTS_STOP_LEARN_MIN_TRADES, 40)), 5, 10000),
+    stopLearnConfidence: clamp(numberOr(env.SPORTS_STOP_LEARN_CONFIDENCE, 1.5), 0, 5),
+    exitMaxSlippageCents: clamp(Math.floor(numberOr(env.SPORTS_EXIT_MAX_SLIPPAGE_CENTS, 2)), 0, 20),
 
     // --- execution ---
     makerFirst: String(env.SPORTS_MAKER_FIRST ?? "true").toLowerCase() !== "false",

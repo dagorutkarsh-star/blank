@@ -19,6 +19,7 @@ It runs as a Cloudflare Worker with a D1 database and a cron job every minute, t
 | Maker-first post-only bid, then IOC at the ask, capped by the approved price and checked against depth | Same, plus it won't chase at the ask once the game is about to start |
 | Ladder sizing, daily cost cap, cash reserve, daily and total loss stops | **Each bet is about $50 and never more** (worst-case price + fee). **A game can never lose more than $200** across all its bets. The daily cap, cash reserve and loss stops work the same. Ladder is off |
 | Skipped trades get a hypothetical P/L | Same (`would_pnl_dollars`) |
+| Exit lab (shadow only: replays trades through stop / take / trail rules) | **Take profit is active** and **stop loss is learned**. See [Exits](#exits) |
 
 Each minute the bot does this:
 1. Gets odds for each sport. The result is cached for `ODDS_REFRESH_SECONDS`, because each call costs Odds API credits.
@@ -29,6 +30,28 @@ Each minute the bot does this:
 6. Executes, best edge first, up to `SPORTS_MAX_ORDERS_PER_RUN` trades.
 
 After each run it settles finished games.
+
+## Exits
+
+Each minute, every open position is **marked**. The bot records the bid it could sell at right now and, before the game, the sportsbook fair value of what it holds.
+
+**Take profit (active)** sells as soon as any of these rules fires (`SPORTS_TAKE_PROFIT`):
+- `value:0.03`: before the game, the bid is 3¢ or more above sportsbook fair value. The market is overpaying for what you hold, so you sell and keep the gain. This is "the odds are great".
+- `gain:0.7`: the bid has captured 70% of the maximum possible gain. Bought at 60¢, it sells at 88¢.
+- `lock:0.96`: the bid reaches 96¢.
+
+**Stop loss (learned).** With `SPORTS_STOP_LOSS="learn"` no stop is used at first. The exit lab never trades. When a position settles, the lab replays its minute-by-minute marks through each candidate stop:
+- `loss:f`: the bid has fallen by fraction f
+- `doubt:m`: before the game, the books' fair value has dropped m below the entry price
+- `trail:d`: the bid is d below its peak
+
+Each candidate is combined with the active take-profit and compared with the same trade without a stop, after the real sale cost (bid + taker fee). A stop is **switched on automatically only once its improvement is convincing**: at least 40 settled trades, and a lower confidence bound (mean − 1.5 × standard error) above zero. Every 25 trades the lab also tries variants of its best rules. Rules that only start existing are scored only on trades taken after they were added. To force fixed stops instead, set e.g. `SPORTS_STOP_LOSS="loss:0.4,doubt:0.05"`.
+
+Rules that use fair value only apply **before the game starts**. Once a game is live, a 15-minute odds cache is too slow, so only price rules are used.
+
+Sold bets still count toward the game: the same side only, the 4-bet limit, and any realized loss toward the $200 cap. Sold positions keep being marked until settlement, so the lab can compare "sold" with "held". `/status` shows `exits_vs_holding`.
+
+Check what the lab has learned: `GET /exits`, which lists the active rules and every candidate's trades, P/L per contract, improvement vs. baseline, losses saved and winners cut short.
 
 ## Setup
 
@@ -66,7 +89,8 @@ Suggested path: run in paper mode for at least a few hundred settled trades, the
 ## Honest caveats
 
 - **Sports markets are harder than the BTC hourly markets.** The BTC bot's edge comes from a volatility model that Kalshi's book lags behind. Here the reference is the same public sportsbook odds that Kalshi market makers also watch, so expect fewer and smaller edges. Most of them will show up around line moves.
-- **Pregame only.** In-game odds move faster than a 1-minute cron plus a 15-minute odds cache can follow.
+- **Entries are pregame only.** In-game odds move faster than a 1-minute cron plus a 15-minute odds cache can follow. Exits keep working during the game, using price rules.
+- **Selling in live mode** uses a reduce-only IOC on the opposite book side. Paper mode simulates it against the real bids. The live sell path is untested against real Kalshi orders, so watch the first few live exits.
 - **Team matching** is strict and covered by tests, but check `/scan` → `unmatched` when you add a new league.
 - **Sizing:** `SPORTS_BET_DOLLARS=50`, `SPORTS_MAX_BET_DOLLARS=50`, `SPORTS_MAX_LOSS_PER_EVENT_DOLLARS=200`. The paper limits are a $5,000 bankroll, $1,000/day spend, a -$500/day stop and a -$2,000 total stop. Lower these before going live. The ladder (martingale-style) is off.
 

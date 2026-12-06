@@ -1,0 +1,330 @@
+// Exits: take profit (active) + stop loss (learned), adapted from the BTC bot's exit lab.
+//
+// Every minute each open position is "marked": the live bid for our side (what we could sell at now) and, before the
+// game starts, the sportsbook fair value of what we hold. The ACTIVE policy (take-profit rules + the stop-loss rule the
+// lab has learned, if any) is checked on every mark and sells when it triggers.
+//
+// The LAB never trades. When a position settles, its minute-by-minute marks are replayed through every candidate
+// stop-loss (and take-profit) rule, and each rule is scored on P/L per contract after the real sale cost (bid + taker
+// fee) against the same trade under the active take-profit with no stop. A stop-loss is switched on only when it has
+// beaten "no stop" over enough settled trades that the improvement is unlikely to be luck.
+import { ORDERS, loadState, saveState, updateOrder } from "./db.js";
+import { ORDER_PATH, bookQuote, kalshiRequest } from "./kalshi.js";
+import { consensus, oddsForSport } from "./odds.js";
+import { clean, feePerContract, iso } from "./util.js";
+
+// ---------- rules ----------
+// value:m  sell when (pregame) the bid is m above sportsbook fair value: the market overpays for what we hold
+// gain:s   sell when the bid has captured share s of the maximum possible gain (entry -> $1)
+// lock:x   sell when the bid reaches x
+// loss:f   stop: sell when the bid has fallen to entry * (1 - f)
+// doubt:m  stop: sell when (pregame) fair value has fallen m below what we paid (news moved the line against us)
+// trail:d  stop: sell when the bid falls d below its peak, once the peak is above entry
+const TAKE_KINDS = new Set(["value", "gain", "lock"]);
+const STOP_KINDS = new Set(["loss", "doubt", "trail"]);
+
+export function parseRules(text) {
+  return String(text || "")
+    .split(",")
+    .map((part) => part.trim().toLowerCase())
+    .filter(Boolean)
+    .map((part) => {
+      const [kind, x] = part.split(":");
+      return { kind, x: Number(x) };
+    })
+    .filter((r) => (TAKE_KINDS.has(r.kind) || STOP_KINDS.has(r.kind)) && Number.isFinite(r.x));
+}
+
+export const ruleId = (r) => `${r.kind}_${Math.round(r.x * 100)}`;
+
+export function ruleLabel(r) {
+  const c = Math.round(r.x * 100);
+  return {
+    value: `Take: bid ${c}c above fair value`,
+    gain: `Take: ${c}% of max gain captured`,
+    lock: `Take: bid reaches ${c}c`,
+    loss: `Stop: bid down ${c}%`,
+    doubt: `Stop: fair value ${c}c below entry`,
+    trail: `Stop: trailing ${c}c from peak`
+  }[r.kind] || ruleId(r);
+}
+
+const EPS = 1e-9; // prices are whole cents; keep 0.60 - 0.05 == 0.55
+
+// obs: { bid, p (fair value of our side, NaN when unknown/in-game), entry, started }; mem keeps the peak bid
+export function ruleTriggered(r, obs, mem) {
+  const { bid, p, entry, started } = obs;
+  if (!(bid > 0)) return false;
+  mem.peak = Math.max(mem.peak || 0, bid);
+  switch (r.kind) {
+    case "value": return !started && Number.isFinite(p) && bid >= p + r.x - EPS;
+    case "gain": return bid >= entry + r.x * (1 - entry) - EPS;
+    case "lock": return bid >= r.x - EPS;
+    case "loss": return bid <= entry * (1 - r.x) + EPS;
+    case "doubt": return !started && Number.isFinite(p) && p <= entry - r.x + EPS;
+    case "trail": return mem.peak > entry && bid <= mem.peak - r.x + EPS;
+    default: return false;
+  }
+}
+
+// policy: { take: [rules], stop: [rules] } -> the first rule that fires, or null
+export function exitDecision(policy, obs, mem) {
+  // update the peak first so trailing stops see this minute's high
+  mem.peak = Math.max(mem.peak || 0, obs.bid > 0 ? obs.bid : 0);
+  for (const r of policy.take) if (ruleTriggered(r, obs, mem)) return { reason: ruleId(r), kind: "take" };
+  for (const r of policy.stop) if (ruleTriggered(r, obs, mem)) return { reason: ruleId(r), kind: "stop" };
+  return null;
+}
+
+// P/L per contract of a position replayed through a policy: sell at the first triggering mark (bid - taker fee), else hold.
+export function replay(policy, marks, entry, entryFee, payout, startMs) {
+  const mem = {};
+  for (const m of marks) {
+    const hit = exitDecision(policy, { bid: m.bid, p: m.p, entry, started: Date.parse(m.ts) >= startMs }, mem);
+    if (hit) return { pc: m.bid - entry - entryFee - feePerContract(m.bid, 1), exitAt: m.ts, exitBid: m.bid, reason: hit.reason };
+  }
+  return { pc: payout - entry - entryFee, exitAt: null };
+}
+
+// ---------- the exit lab ----------
+const STOP_SEEDS = ["loss:0.25", "loss:0.4", "loss:0.6", "doubt:0.03", "doubt:0.06", "trail:0.15", "trail:0.25"];
+const TAKE_SEEDS = ["value:0.02", "value:0.05", "gain:0.5", "gain:0.7", "lock:0.93", "lock:0.97"];
+const LAB_KEY = "exit_lab_v1";
+const GENERATE_EVERY = 25;
+const MAX_CANDIDATES = 24;
+
+function blankLab() {
+  const c = {};
+  for (const t of [...STOP_SEEDS, ...TAKE_SEEDS]) {
+    const [r] = parseRules(t);
+    c[ruleId(r)] = { rule: r, n: 0, sumDiff: 0, sumDiff2: 0, sumPc: 0, exits: 0, savedLosses: 0, cutWinners: 0, createdAt: "1970-01-01T00:00:00Z" };
+  }
+  return { candidates: c, baseline: { n: 0, sumPc: 0 }, trades: 0, sinceGen: 0, retired: [], activeStop: null, activeStopSince: null };
+}
+
+const stats = (c) => {
+  const mean = c.n ? c.sumDiff / c.n : 0;
+  const v = c.n > 1 ? Math.max((c.sumDiff2 - c.n * mean * mean) / (c.n - 1), 0) : Infinity;
+  return { mean, se: Math.sqrt(v / Math.max(c.n, 1)) };
+};
+
+// The stop with the best lower confidence bound on its improvement over "no stop"; null if none is convincingly better.
+export function learnedStop(lab, config) {
+  if (!lab) return null;
+  let best = null, bestLow = 0;
+  for (const c of Object.values(lab.candidates)) {
+    if (!STOP_KINDS.has(c.rule.kind) || c.n < config.stopLearnMinTrades) continue;
+    const { mean, se } = stats(c);
+    const low = mean - config.stopLearnConfidence * se;
+    if (low > bestLow) { bestLow = low; best = c.rule; }
+  }
+  return best;
+}
+
+function mutate(rule) {
+  const r2 = (v) => Math.round(v * 100) / 100;
+  const k = rule.kind, x = rule.x;
+  const bounds = { loss: [0.1, 0.9], doubt: [0.01, 0.2], trail: [0.05, 0.5], value: [0, 0.2], gain: [0.2, 0.95], lock: [0.8, 0.99] }[k];
+  return [x * 0.75, x * 1.25].map((v) => ({ kind: k, x: r2(Math.min(bounds[1], Math.max(bounds[0], v))) }));
+}
+
+function evolve(lab, config) {
+  const ranked = Object.values(lab.candidates).filter((c) => c.n >= config.stopLearnMinTrades).sort((a, b) => stats(b).mean - stats(a).mean);
+  for (const parent of [...ranked.filter((c) => STOP_KINDS.has(c.rule.kind)).slice(0, 2), ...ranked.filter((c) => TAKE_KINDS.has(c.rule.kind)).slice(0, 1)]) {
+    for (const rule of mutate(parent.rule)) {
+      const id = ruleId(rule);
+      if (lab.candidates[id] || lab.retired.includes(id)) continue;
+      lab.candidates[id] = { rule, n: 0, sumDiff: 0, sumDiff2: 0, sumPc: 0, exits: 0, savedLosses: 0, cutWinners: 0, createdAt: iso(), parent: ruleId(parent.rule) };
+      break;
+    }
+  }
+  while (Object.keys(lab.candidates).length > MAX_CANDIDATES) {
+    const worst = Object.entries(lab.candidates).filter(([, c]) => c.n >= config.stopLearnMinTrades).sort((a, b) => stats(a[1]).mean - stats(b[1]).mean)[0];
+    if (!worst) break;
+    lab.retired.push(worst[0]);
+    delete lab.candidates[worst[0]];
+  }
+}
+
+export async function ensureExitSchema(env) {
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS sports_marks (capture_id TEXT NOT NULL, ts TEXT NOT NULL, bid REAL, bid_size REAL, p REAL,
+    PRIMARY KEY (capture_id, ts))`).run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS sports_exit_trades (capture_id TEXT PRIMARY KEY, created_at TEXT, ticker TEXT, entry REAL,
+    contracts REAL, result TEXT, marks INTEGER, hold_pc REAL, baseline_pc REAL, outcomes TEXT)`).run();
+}
+
+export async function activePolicy(env, config) {
+  if (config.stopMode === "learn") {
+    const lab = await loadState(env, LAB_KEY);
+    const stop = learnedStop(lab, config);
+    return { take: config.takeRules, stop: stop ? [stop] : [], learned: true };
+  }
+  return { take: config.takeRules, stop: config.stopRules, learned: false };
+}
+
+export async function runExitLab(env, config, limit = 20) {
+  await ensureExitSchema(env);
+  const lab = (await loadState(env, LAB_KEY)) || blankLab();
+  const { results = [] } = await env.DB.prepare(`SELECT o.capture_id,o.created_at,o.ticker,o.outcome_side,o.fill_count,o.average_fill_price_dollars,
+      o.average_fee_paid_dollars,o.market_result,o.start_time FROM ${ORDERS} o LEFT JOIN sports_exit_trades x ON x.capture_id=o.capture_id
+    WHERE x.capture_id IS NULL AND o.market_result IN ('yes','no') AND COALESCE(o.fill_count,0)>0
+    ORDER BY o.settled_at ASC LIMIT ?`).bind(limit).all();
+  const baselinePolicy = { take: config.takeRules, stop: [] };
+  for (const t of results) {
+    const { results: marks = [] } = await env.DB.prepare(`SELECT ts,bid,p FROM sports_marks WHERE capture_id=? ORDER BY ts ASC`).bind(t.capture_id).all();
+    const entry = Number(t.average_fill_price_dollars), entryFee = Number(t.average_fee_paid_dollars || 0);
+    const payout = t.market_result === t.outcome_side ? 1 : 0;
+    const startMs = Date.parse(t.start_time || t.created_at);
+    const pts = marks.map((m) => ({ ts: m.ts, bid: Number(m.bid), p: m.p === null ? NaN : Number(m.p) }));
+    const holdPc = payout - entry - entryFee;
+    const base = replay(baselinePolicy, pts, entry, entryFee, payout, startMs);
+    const outcomes = {};
+    for (const [id, c] of Object.entries(lab.candidates)) {
+      if (t.created_at < c.createdAt) continue; // new candidates are scored only on trades taken after they existed
+      // a stop is tested on top of the active take-profit; a take rule is tested alone (no stop)
+      const policy = STOP_KINDS.has(c.rule.kind) ? { take: config.takeRules, stop: [c.rule] } : { take: [c.rule], stop: [] };
+      const r = replay(policy, pts, entry, entryFee, payout, startMs);
+      const diff = r.pc - (STOP_KINDS.has(c.rule.kind) ? base.pc : holdPc);
+      c.n += 1; c.sumPc += r.pc; c.sumDiff += diff; c.sumDiff2 += diff * diff;
+      if (r.exitAt && r.reason === id) { c.exits += 1; if (holdPc < 0) c.savedLosses += 1; else c.cutWinners += 1; }
+      outcomes[id] = Math.round(r.pc * 1e4) / 1e4;
+    }
+    lab.baseline.n += 1; lab.baseline.sumPc += base.pc;
+    lab.trades += 1; lab.sinceGen += 1;
+    if (lab.sinceGen >= GENERATE_EVERY) { lab.sinceGen = 0; evolve(lab, config); }
+    await env.DB.prepare(`INSERT OR IGNORE INTO sports_exit_trades (capture_id,created_at,ticker,entry,contracts,result,marks,hold_pc,baseline_pc,outcomes)
+      VALUES (?,?,?,?,?,?,?,?,?,?)`).bind(t.capture_id, t.created_at, t.ticker, entry, Number(t.fill_count), t.market_result, pts.length,
+      holdPc, base.pc, JSON.stringify(outcomes)).run();
+  }
+  const stop = learnedStop(lab, config);
+  const stopId = stop ? ruleId(stop) : null;
+  if (stopId !== lab.activeStop) { lab.activeStop = stopId; lab.activeStopSince = iso(); lab.changed = true; }
+  if (results.length || lab.changed) { delete lab.changed; await saveState(env, LAB_KEY, lab); }
+  return { processed: results.length, activeStop: stopId };
+}
+
+export async function exitLabReport(env, config) {
+  const lab = await loadState(env, LAB_KEY);
+  const policy = await activePolicy(env, config);
+  const describe = (rules) => rules.map((r) => ({ id: ruleId(r), label: ruleLabel(r) }));
+  if (!lab) return { active: { take: describe(policy.take), stop: describe(policy.stop) }, trades: 0 };
+  const rows = Object.entries(lab.candidates).map(([id, c]) => {
+    const { mean, se } = stats(c);
+    return { id, label: ruleLabel(c.rule), type: STOP_KINDS.has(c.rule.kind) ? "stop" : "take", trades: c.n,
+      perContract: c.n ? +(c.sumPc / c.n).toFixed(4) : null, vsBaseline: c.n ? +mean.toFixed(4) : null, se: Number.isFinite(se) ? +se.toFixed(4) : null,
+      exits: c.exits, savedLosses: c.savedLosses, cutWinners: c.cutWinners, learning: c.n < config.stopLearnMinTrades };
+  }).sort((a, b) => (b.vsBaseline ?? -9) - (a.vsBaseline ?? -9));
+  return {
+    active: { take: describe(policy.take), stop: describe(policy.stop), stopMode: config.stopMode },
+    trades: lab.trades, baselinePerContract: lab.baseline.n ? +(lab.baseline.sumPc / lab.baseline.n).toFixed(4) : null,
+    needTradesToLearn: config.stopLearnMinTrades, activeStopSince: lab.activeStopSince, candidates: rows, retired: lab.retired
+  };
+}
+
+// ---------- marking & selling ----------
+function sellable(quote, outcome, floor) {
+  // our side's bids at or above `floor`: what an immediate sale would fill, and its average price
+  const levels = (outcome === "yes" ? quote.yesLevels : quote.noLevels).filter(([p]) => p >= floor - 1e-9).sort((a, b) => b[0] - a[0]);
+  let qty = 0, value = 0;
+  for (const [p, q] of levels) { qty += q; value += p * q; }
+  return { qty, vwap: qty ? value / qty : 0 };
+}
+
+async function fairForPosition(env, config, row, cache) {
+  if (!row.sport_key || !row.odds_game_id || !row.backs) return NaN;
+  try {
+    cache[row.sport_key] ||= (await oddsForSport(env, config, row.sport_key)).games;
+    const game = cache[row.sport_key].find((g) => g.id === row.odds_game_id);
+    const fair = game && consensus(game, config);
+    if (!fair) return NaN;
+    return row.backs.split("|").reduce((a, name) => a + (fair.probs[name] ?? NaN), 0);
+  } catch {
+    return NaN;
+  }
+}
+
+// Mark every open position and sell the ones the active policy says to exit. Runs every minute, even when halted.
+export async function monitorPositions(env, config, now = Date.now()) {
+  await ensureExitSchema(env);
+  const { results: rows = [] } = await env.DB.prepare(`SELECT * FROM ${ORDERS} WHERE paper=? AND market_result IS NULL
+    AND status IN ('FILLED','PARTIAL_FILL','EXITED') AND COALESCE(fill_count,0)>0 ORDER BY created_at ASC LIMIT 40`)
+    .bind(config.paper ? 1 : 0).all();
+  if (!rows.length) return [];
+  const policy = await activePolicy(env, config);
+  const cache = {};
+  const ts = iso(Math.floor(now / 6e4) * 6e4);
+  const out = [];
+  for (const row of rows) {
+    try {
+      const quote = await bookQuote(row.ticker);
+      const outcome = row.outcome_side;
+      const bid = outcome === "yes" ? quote.yesBid : quote.noBid;
+      const bidSize = outcome === "yes" ? quote.yesBidSize : quote.noBidSize;
+      const started = row.start_time ? now >= Date.parse(row.start_time) : true;
+      const p = started ? NaN : await fairForPosition(env, config, row, cache);
+      await env.DB.prepare(`INSERT OR IGNORE INTO sports_marks (capture_id,ts,bid,bid_size,p) VALUES (?,?,?,?,?)`)
+        .bind(row.capture_id, ts, bid || null, bidSize || null, Number.isFinite(p) ? Math.round(p * 1e4) / 1e4 : null).run();
+      const peak = Math.max(Number(row.peak_bid || 0), bid || 0);
+      if (peak > Number(row.peak_bid || 0)) await updateOrder(env, row.capture_id, { peak_bid: peak });
+      const held = Number(row.fill_count) - Number(row.exit_contracts || 0);
+      if (!(config.exitsEnabled && bid > 0 && held >= 1 && row.status !== "EXITED")) continue; // exited: still marked, for the lab
+      const entry = Number(row.average_fill_price_dollars);
+      const hit = exitDecision(policy, { bid, p, entry, started }, { peak: Number(row.peak_bid || 0) });
+      if (!hit) continue;
+      out.push(await sellPosition(env, config, row, quote, hit));
+    } catch (error) {
+      out.push({ captureId: row.capture_id, error: clean(error.message) });
+    }
+  }
+  return out;
+}
+
+async function sellPosition(env, config, row, quote, hit) {
+  const outcome = row.outcome_side;
+  const remaining = Math.floor(Number(row.fill_count) - Number(row.exit_contracts || 0) + 1e-9);
+  const best = outcome === "yes" ? quote.yesBid : quote.noBid;
+  const floor = Math.round((best - config.exitMaxSlippageCents / 100) * 100) / 100;
+  const book = sellable(quote, outcome, floor);
+  const want = Math.min(remaining, Math.floor(book.qty + 1e-9));
+  if (want < 1) return { captureId: row.capture_id, status: "EXIT_NO_BIDS", reason: hit.reason };
+  let sold = 0, price = 0, fee = 0;
+  if (config.paper) {
+    // walk the bids from the top for `want` contracts
+    let left = want, value = 0;
+    for (const [p, q] of (outcome === "yes" ? quote.yesLevels : quote.noLevels).filter(([p]) => p >= floor - 1e-9).sort((a, b) => b[0] - a[0])) {
+      const take = Math.min(left, q); value += take * p; left -= take;
+      if (left <= 0) break;
+    }
+    sold = want; price = value / want; fee = feePerContract(price, want, config.feeRate) * want;
+  } else {
+    // sell = the opposite book side of the buy, reduce-only, immediate-or-cancel at the floor price (YES terms)
+    const order = await kalshiRequest(config, "POST", ORDER_PATH, {
+      ticker: row.ticker, client_order_id: crypto.randomUUID(), side: row.book_side === "bid" ? "ask" : "bid", count: want.toFixed(2),
+      price: (outcome === "yes" ? floor : 1 - floor).toFixed(4), time_in_force: "immediate_or_cancel",
+      self_trade_prevention_type: "taker_at_cross", cancel_order_on_pause: true, reduce_only: true, exchange_index: -1
+    });
+    sold = Number(order.fill_count || 0);
+    if (sold > 0) {
+      const yesAvg = Number(order.average_fill_price);
+      price = outcome === "yes" ? yesAvg : 1 - yesAvg;
+      fee = Number(order.average_fee_paid || 0) * sold;
+    }
+  }
+  if (sold < 1) return { captureId: row.capture_id, status: "EXIT_NO_FILL", reason: hit.reason };
+  const prevC = Number(row.exit_contracts || 0), prevP = Number(row.exit_price_dollars || 0), prevF = Number(row.exit_fee_dollars || 0);
+  const exitC = prevC + sold;
+  const exitP = (prevC * prevP + sold * price) / exitC;
+  const exitF = prevF + fee;
+  const entry = Number(row.average_fill_price_dollars), entryFee = Number(row.average_fee_paid_dollars || 0);
+  const fully = exitC >= Number(row.fill_count) - 1e-9;
+  const fields = { exit_contracts: exitC, exit_price_dollars: Math.round(exitP * 1e4) / 1e4, exit_fee_dollars: Math.round(exitF * 1e4) / 1e4,
+    exit_reason: hit.reason, exited_at: iso() };
+  if (fully) {
+    fields.status = "EXITED";
+    fields.realized_pnl_dollars = Math.round((exitC * (exitP - entry - entryFee) - exitF) * 1e4) / 1e4;
+    fields.settled_at = iso();
+  }
+  await updateOrder(env, row.capture_id, fields);
+  return { captureId: row.capture_id, status: fully ? "EXITED" : "PARTIAL_EXIT", sold, price: Math.round(price * 1e4) / 1e4, reason: hit.reason, kind: hit.kind,
+    pnl: fields.realized_pnl_dollars, game: row.game };
+}

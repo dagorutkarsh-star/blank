@@ -47,7 +47,9 @@ export async function ensureSchema(env) {
   )`).run();
   const { results: cols = [] } = await env.DB.prepare(`PRAGMA table_info(${ORDERS})`).all();
   const have = new Set(cols.map((c) => c.name));
-  for (const [name, type] of [["backs", "TEXT"], ["max_loss_dollars", "REAL"]]) {
+  for (const [name, type] of [["backs", "TEXT"], ["max_loss_dollars", "REAL"], ["sport_key", "TEXT"], ["odds_game_id", "TEXT"],
+    ["peak_bid", "REAL"], ["exit_contracts", "REAL"], ["exit_price_dollars", "REAL"], ["exit_fee_dollars", "REAL"], ["exit_reason", "TEXT"],
+    ["exited_at", "TEXT"], ["hold_pnl_dollars", "REAL"]]) {
     if (!have.has(name)) await env.DB.prepare(`ALTER TABLE ${ORDERS} ADD COLUMN ${name} ${type}`).run();
   }
   await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_sports_orders_event ON ${ORDERS}(event_ticker, paper)`).run();

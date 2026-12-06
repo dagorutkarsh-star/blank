@@ -67,6 +67,7 @@ export function pickTradeForEvent(matchedEvent, quotes, config, now = Date.now()
           backs,
           lane_id: market.ticker.split("-")[0],
           event_ticker: event,
+          odds_game_id: game.id,
           ticker: market.ticker,
           direction,
           team: outcomeName,

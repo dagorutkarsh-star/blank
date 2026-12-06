@@ -32,7 +32,7 @@ async function paperBalance(env, config) {
 export async function eventPositions(env, paper, eventTickers) {
   const out = {};
   if (!eventTickers.length) return out;
-  const { results = [] } = await env.DB.prepare(`SELECT event_ticker,status,backs,max_loss_dollars,created_at FROM ${ORDERS}
+  const { results = [] } = await env.DB.prepare(`SELECT event_ticker,status,backs,max_loss_dollars,realized_pnl_dollars,created_at FROM ${ORDERS}
     WHERE paper=? AND event_ticker IN (${eventTickers.map(() => "?").join(",")})`).bind(paper ? 1 : 0, ...eventTickers).all();
   for (const row of results) {
     const e = (out[row.event_ticker] ||= { backs: [], positions: 0, attempts: 0, exposure: 0, lastAt: 0 });
@@ -41,6 +41,11 @@ export async function eventPositions(env, paper, eventTickers) {
     if (OPEN_STATUSES.includes(`'${row.status}'`) || row.status === "CLAIMED") {
       e.positions += 1;
       e.exposure += Number(row.max_loss_dollars || 0);
+      if (row.backs && !e.backs.includes(row.backs)) e.backs.push(row.backs);
+    } else if (row.status === "EXITED") {
+      // a sold bet still counts: same side only, toward the bet count, and any realized loss toward the $200 game cap
+      e.positions += 1;
+      e.exposure += Math.max(0, -Number(row.realized_pnl_dollars || 0));
       if (row.backs && !e.backs.includes(row.backs)) e.backs.push(row.backs);
     }
   }
@@ -53,10 +58,11 @@ async function claimSignal(env, signal, config, now) {
   const bookSide = outcome === "yes" ? "bid" : "ask";
   const result = await env.DB.prepare(`INSERT OR IGNORE INTO ${ORDERS}
     (capture_id,paper,lane_id,event_ticker,ticker,game,team,backs,start_time,outcome_side,book_side,signal_probability,signal_edge,
-     signal_price_dollars,books,contracts,status,attempts,created_at,updated_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'CLAIMED',1,?,?)`).bind(
+     signal_price_dollars,books,contracts,sport_key,odds_game_id,status,attempts,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'CLAIMED',1,?,?)`).bind(
     signal.capture_id, config.paper ? 1 : 0, signal.lane_id, signal.event_ticker, signal.ticker, signal.game, signal.team, signal.backs || null,
-    signal.start_time, outcome, bookSide, signal.probability, signal.edge, signal.ask, signal.books ?? null, config.contracts, iso(now), iso(now)
+    signal.start_time, outcome, bookSide, signal.probability, signal.edge, signal.ask, signal.books ?? null, config.contracts,
+    signal.sport_key || null, signal.odds_game_id || null, iso(now), iso(now)
   ).run();
   if (Number(result.meta?.changes || 0) !== 1) return null;
   return { outcome, bookSide };

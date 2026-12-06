@@ -133,3 +133,32 @@ test("college names as Kalshi writes them", () => {
   assert.equal(outcomeForLabel("Texas", ["Texas Longhorns", "Texas Tech Red Raiders"]), null, "ambiguous inside one game -> skip");
   assert.equal(outcomeForLabel("Texas", ["Texas Longhorns", "Boise State Broncos"]), "Texas Longhorns");
 });
+
+import { parseRules, ruleTriggered, replay, learnedStop } from "../src/exits.js";
+
+test("exit rules", () => {
+  const [value, gain, lock, loss, doubt, trail] = parseRules("value:0.03,gain:0.7,lock:0.96,loss:0.4,doubt:0.05,trail:0.15");
+  const o = (bid, p = NaN, started = false) => ({ bid, p, entry: 0.6, started });
+  assert.ok(ruleTriggered(value, o(0.76, 0.72), {}));
+  assert.ok(!ruleTriggered(value, o(0.76, 0.72, true), {}), "fair-value rules are pregame only");
+  assert.ok(ruleTriggered(gain, o(0.88), {}) && !ruleTriggered(gain, o(0.87), {}));
+  assert.ok(ruleTriggered(lock, o(0.96), {}));
+  assert.ok(ruleTriggered(loss, o(0.36), {}) && !ruleTriggered(loss, o(0.37), {}));
+  assert.ok(ruleTriggered(doubt, o(0.5, 0.55), {}));
+  const mem = {};
+  assert.ok(!ruleTriggered(trail, o(0.8), mem));
+  assert.ok(ruleTriggered(trail, o(0.65), mem), "15c off the 0.80 peak");
+  assert.deepEqual(parseRules("bogus:1,loss:x"), []);
+});
+
+test("replay and stop learning need evidence", () => {
+  const marks = [0.55, 0.4, 0.3].map((bid, i) => ({ ts: new Date(i * 6e4).toISOString(), bid, p: NaN }));
+  const r = replay({ take: [], stop: parseRules("loss:0.4") }, marks, 0.6, 0.02, 0, 0);
+  assert.equal(r.exitBid, 0.3);
+  assert.equal(replay({ take: [], stop: [] }, marks, 0.6, 0.02, 0, 0).pc, -0.62);
+  const cfg = { stopLearnMinTrades: 40, stopLearnConfidence: 1.5 };
+  const c = (n, mean, sd) => ({ rule: { kind: "loss", x: 0.4 }, n, sumDiff: n * mean, sumDiff2: (n - 1) * sd * sd + n * mean * mean });
+  assert.equal(learnedStop({ candidates: { a: c(20, 0.1, 0.1) } }, cfg), null, "too few trades");
+  assert.equal(learnedStop({ candidates: { a: c(100, 0.01, 0.3) } }, cfg), null, "improvement within noise");
+  assert.deepEqual(learnedStop({ candidates: { a: c(100, 0.08, 0.3) } }, cfg), { kind: "loss", x: 0.4 });
+});
