@@ -10,7 +10,7 @@ crons = ["* * * * *"]
 [[d1_databases]]
 binding = "DB"
 database_name = "kalshi-sports-auto"
-database_id = "REPLACE_WITH_D1_DATABASE_ID"   # wrangler d1 create kalshi-sports-auto
+database_id = "f19c704b-17eb-466f-8990-bc51b3e65ace"
 
 [vars]
 # ---- safety switches (paper mode is ON until you turn it off) ----
@@ -36,14 +36,21 @@ SPORTS_MIN_MINUTES_TO_START = "10"
 SPORTS_MAX_HOURS_TO_START = "8"
 
 # ---- sizing & risk ----
-SPORTS_ORDER_CONTRACTS = "5"
+# each bet ~ $50 (never more); a game can hold several bets, all on the SAME outcome,
+# and the most one game can lose (all its bets' cost + fees) is $200
+SPORTS_BET_DOLLARS = "50"
+SPORTS_MAX_BET_DOLLARS = "50"
+SPORTS_MAX_LOSS_PER_EVENT_DOLLARS = "200"
+SPORTS_MAX_TRADES_PER_EVENT = "4"
+SPORTS_EVENT_COOLDOWN_SECONDS = "600"
 SPORTS_LADDER = ""
-SPORTS_DAILY_MAX_COST_DOLLARS = "25"
-SPORTS_DAILY_LOSS_LIMIT_DOLLARS = "10"
-SPORTS_MAX_TOTAL_LOSS_DOLLARS = "75"
+SPORTS_PAPER_BANKROLL_DOLLARS = "5000"
+SPORTS_DAILY_MAX_COST_DOLLARS = "1000"
+SPORTS_DAILY_LOSS_LIMIT_DOLLARS = "500"
+SPORTS_MAX_TOTAL_LOSS_DOLLARS = "2000"
 SPORTS_CASH_RESERVE_DOLLARS = "5"
-SPORTS_MAX_ORDERS_PER_RUN = "2"
-SPORTS_MAX_OPEN_POSITIONS = "6"
+SPORTS_MAX_ORDERS_PER_RUN = "3"
+SPORTS_MAX_OPEN_POSITIONS = "40"
 
 # ---- execution ----
 SPORTS_MAKER_FIRST = "true"

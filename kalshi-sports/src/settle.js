@@ -30,8 +30,14 @@ export function nextLadderStep(ladder, last) {
   return { step: step + 1, reason: `previous trade (${ladder[step]}) lost: up to ${ladder[step + 1]}` };
 }
 
-export async function sizeNextTrade(env, config) {
-  if (!config.ladder.length) return { contracts: config.contracts, step: null, reason: "flat size" };
+export async function sizeNextTrade(env, config, signal) {
+  if (!config.ladder.length) {
+    if (config.betDollars > 0 && signal?.ask > 0) {
+      const unit = signal.ask + feePerContract(signal.ask, 1, config.feeRate);
+      return { contracts: Math.max(1, Math.floor(Math.min(config.betDollars, config.maxBetDollars) / unit + 1e-9)), step: null, reason: `~$${config.betDollars} per bet` };
+    }
+    return { contracts: config.contracts, step: null, reason: "flat size" };
+  }
   // sports games overlap, so the ladder waits for the previous filled trade to settle before stepping
   const last = await env.DB.prepare(`SELECT ticker,outcome_side,contracts,ladder_step,market_result FROM ${ORDERS}
     WHERE paper=? AND status IN ('FILLED','PARTIAL_FILL') AND COALESCE(fill_count,0)>0 ORDER BY created_at DESC LIMIT 1`).bind(config.paper ? 1 : 0).first();

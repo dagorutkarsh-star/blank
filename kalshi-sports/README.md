@@ -15,9 +15,9 @@ It runs as a Cloudflare Worker with a D1 database and a cron job every minute, t
 | Max disagreement 10¢ ("too good to be true") | `SPORTS_MAX_DISAGREEMENT` 8¢. A bigger gap usually means stale odds, breaking news or a bad team match |
 | Volatility-spike filter (30-min σ / 300-min σ) | **Book-dispersion filter**: skip when books disagree (std > 3¢) or fewer than 3 fresh books |
 | Trade window: minute :10–:49 of the hour | Pregame window: 8 h to 10 min before the start |
-| One trade per hour (event) | One trade per game (event) |
+| One trade per hour (event) | **Several bets per game, all backing the same outcome.** YES on Buffalo and NO on Kansas City both mean "Buffalo wins", so they can be combined. YES on Kansas City after betting Buffalo is refused. At most 4 bets per game, 10 min apart |
 | Maker-first post-only bid, then IOC at the ask, capped by the approved price and checked against depth | Same, plus it won't chase at the ask once the game is about to start |
-| Ladder sizing, daily cost cap, cash reserve, daily and total loss stops | Same (the ladder waits for the previous filled trade to settle, because games overlap) |
+| Ladder sizing, daily cost cap, cash reserve, daily and total loss stops | **Each bet is about $50 and never more** (worst-case price + fee). **A game can never lose more than $200** across all its bets. The daily cap, cash reserve and loss stops work the same. Ladder is off |
 | Skipped trades get a hypothetical P/L | Same (`would_pnl_dollars`) |
 
 Each minute the bot does this:
@@ -68,7 +68,7 @@ Suggested path: run in paper mode for at least a few hundred settled trades, the
 - **Sports markets are harder than the BTC hourly markets.** The BTC bot's edge comes from a volatility model that Kalshi's book lags behind. Here the reference is the same public sportsbook odds that Kalshi market makers also watch, so expect fewer and smaller edges. Most of them will show up around line moves.
 - **Pregame only.** In-game odds move faster than a 1-minute cron plus a 15-minute odds cache can follow.
 - **Team matching** is strict and covered by tests, but check `/scan` → `unmatched` when you add a new league.
-- **Ladder sizing** (martingale-style) is off by default (`SPORTS_LADDER=""`, flat 5 contracts). With overlapping games a losing streak can stack up quickly.
+- **Sizing:** `SPORTS_BET_DOLLARS=50`, `SPORTS_MAX_BET_DOLLARS=50`, `SPORTS_MAX_LOSS_PER_EVENT_DOLLARS=200`. The paper limits are a $5,000 bankroll, $1,000/day spend, a -$500/day stop and a -$2,000 total stop. Lower these before going live. The ladder (martingale-style) is off.
 
 ## Tests
 

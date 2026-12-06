@@ -11,6 +11,7 @@ export async function ensureSchema(env) {
     ticker TEXT NOT NULL,
     game TEXT,
     team TEXT,
+    backs TEXT,
     start_time TEXT,
     outcome_side TEXT NOT NULL CHECK (outcome_side IN ('yes','no')),
     book_side TEXT NOT NULL CHECK (book_side IN ('bid','ask')),
@@ -22,6 +23,7 @@ export async function ensureSchema(env) {
     live_outcome_price_dollars REAL,
     contracts REAL NOT NULL,
     max_cost_dollars REAL,
+    max_loss_dollars REAL,
     status TEXT NOT NULL,
     client_order_id TEXT,
     order_id TEXT,
@@ -43,6 +45,12 @@ export async function ensureSchema(env) {
     settled_at TEXT,
     updated_at TEXT NOT NULL
   )`).run();
+  const { results: cols = [] } = await env.DB.prepare(`PRAGMA table_info(${ORDERS})`).all();
+  const have = new Set(cols.map((c) => c.name));
+  for (const [name, type] of [["backs", "TEXT"], ["max_loss_dollars", "REAL"]]) {
+    if (!have.has(name)) await env.DB.prepare(`ALTER TABLE ${ORDERS} ADD COLUMN ${name} ${type}`).run();
+  }
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_sports_orders_event ON ${ORDERS}(event_ticker, paper)`).run();
   await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_sports_orders_status ON ${ORDERS}(status, updated_at)`).run();
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS sports_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)`).run();
 }

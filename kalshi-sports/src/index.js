@@ -1,7 +1,7 @@
 // Kalshi sports auto-trader (Cloudflare Worker). Same strategy as btc-pulse-live-auto, with sportsbook consensus as fair value.
 import { configFromEnv, liveOrdersAllowed } from "./config.js";
 import { ORDERS, ensureSchema, loadState, saveState, updateOrder } from "./db.js";
-import { executeSignal, processResting } from "./execute.js";
+import { eventPositions, executeSignal, processResting } from "./execute.js";
 import { bookQuote, seriesMarkets } from "./kalshi.js";
 import { matchEvents } from "./match.js";
 import { oddsForSport } from "./odds.js";
@@ -26,7 +26,8 @@ export async function scan(env, config, now = Date.now()) {
       booksLeft -= tickers.length;
       const books = await Promise.all(tickers.map((t) => bookQuote(t).catch(() => null)));
       const quotes = Object.fromEntries(tickers.map((t, i) => [t, books[i]]).filter(([, q]) => q));
-      const picked = pickTrades(inWindow, quotes, config, now);
+      const held = await eventPositions(env, config.paper, inWindow.map((e) => e.event));
+      const picked = pickTrades(inWindow, quotes, config, now, held);
       for (const [k, v] of Object.entries(picked.rejected)) rejected[k] += v;
       signals.push(...picked.signals);
       Object.assign(report, {
@@ -68,10 +69,10 @@ export async function runAutoTrading(env, now = Date.now()) {
   let attempted = 0;
   for (const signal of signals) {
     if (attempted >= config.maxOrdersPerRun) break;
-    const size = await sizeNextTrade(env, config);
+    const size = await sizeNextTrade(env, config, signal);
     if (size.wait) { orders.push({ captureId: signal.capture_id, status: "WAITING_FOR_LAST_RESULT", reason: size.reason }); break; }
     const order = await executeSignal(env, { ...config, contracts: size.contracts }, signal, now);
-    if (order.status === "ALREADY_HANDLED") continue; // one trade per game; doesn't use up this run's slots
+    if (["ALREADY_HANDLED", "CONFLICTS_WITH_POSITION", "EVENT_MAX_TRADES"].includes(order.status)) continue; // doesn't use up this run's slots
     attempted += 1;
     if (order.status !== "ALREADY_HANDLED" && size.step !== null) await updateOrder(env, signal.capture_id, { ladder_step: size.step });
     orders.push({ ...order, edge: Math.round(signal.edge * 1e4) / 1e4, p: Math.round(signal.probability * 1e4) / 1e4, game: signal.game });

@@ -5,13 +5,27 @@ import { feePerContract } from "./util.js";
 import { consensus } from "./odds.js";
 
 export function emptyRejections() {
-  return { outsideWindow: 0, fewBooks: 0, booksDisagree: 0, lowProbability: 0, noBook: 0, overPriceCap: 0, lowEdge: 0, bigDisagreement: 0 };
+  return { outsideWindow: 0, fewBooks: 0, booksDisagree: 0, lowProbability: 0, noBook: 0, overPriceCap: 0, lowEdge: 0, bigDisagreement: 0,
+    eventMaxTrades: 0, eventCooldown: 0, eventLossCap: 0, conflictsWithPosition: 0 };
+}
+
+// The outcomes a bet wins on, as a stable key. In a two-team game YES on A and NO on B back the same thing
+// ("A wins"), so they are compatible; YES on A and YES on B are not.
+export function backsKey(direction, outcomeName, outcomeNames) {
+  const wins = direction === "yes" ? [outcomeName] : outcomeNames.filter((n) => n !== outcomeName);
+  return [...wins].sort().join("|");
 }
 
 // matchedEvent: { event, game, markets: [{ market, outcomeName }] }; quotes: { ticker: parseBook(...) }
+// existing: what this game already holds { backs: [keys of open bets], positions, attempts, exposure, lastAt } or undefined
 // -> { best, rejected, fair } with best = the single best trade for this game (or null)
-export function pickTradeForEvent(matchedEvent, quotes, config, now = Date.now(), rejected = emptyRejections()) {
+export function pickTradeForEvent(matchedEvent, quotes, config, now = Date.now(), rejected = emptyRejections(), existing = undefined) {
   const { event, game, markets } = matchedEvent;
+  if (existing) {
+    if (existing.positions >= config.maxTradesPerEvent) { rejected.eventMaxTrades += 1; return { best: null, rejected, fair: null }; }
+    if (existing.lastAt && now - existing.lastAt < config.eventCooldownSeconds * 1e3) { rejected.eventCooldown += 1; return { best: null, rejected, fair: null }; }
+  }
+  const room = config.maxLossPerEventDollars - (existing?.exposure || 0);
   const start = Date.parse(game.commence_time);
   const minutesToStart = (start - now) / 6e4;
   if (!(minutesToStart >= config.minMinutesToStart && minutesToStart <= config.maxHoursToStart * 60)) {
@@ -24,6 +38,7 @@ export function pickTradeForEvent(matchedEvent, quotes, config, now = Date.now()
     return { best: null, rejected, fair };
   }
   const maxAsk = config.maxPriceCents / 100;
+  const outcomeNames = Object.keys(fair.probs);
   let best = null;
   for (const { market, outcomeName } of markets) {
     const pTeam = fair.probs[outcomeName];
@@ -43,9 +58,13 @@ export function pickTradeForEvent(matchedEvent, quotes, config, now = Date.now()
       const edge = gap - feePerContract(ask, 100, config.feeRate);
       if (edge < config.minEdge) { rejected.lowEdge += 1; continue; }
       if (gap > config.maxDisagreement + 1e-9) { rejected.bigDisagreement += 1; continue; }
+      const backs = backsKey(direction, outcomeName, outcomeNames);
+      if (existing?.backs?.length && existing.backs.some((b) => b !== backs)) { rejected.conflictsWithPosition += 1; continue; }
+      if (room < ask + feePerContract(ask, 1, config.feeRate)) { rejected.eventLossCap += 1; continue; }
       if (!best || edge > best.edge) {
         best = {
-          capture_id: `SPORTS:${event}`,
+          capture_id: `SPORTS:${event}:${(existing?.attempts || 0) + 1}`,
+          backs,
           lane_id: market.ticker.split("-")[0],
           event_ticker: event,
           ticker: market.ticker,
@@ -68,11 +87,11 @@ export function pickTradeForEvent(matchedEvent, quotes, config, now = Date.now()
 }
 
 // All qualifying trades across matched events, best edge first.
-export function pickTrades(matchedEvents, quotes, config, now = Date.now()) {
+export function pickTrades(matchedEvents, quotes, config, now = Date.now(), existingByEvent = {}) {
   const rejected = emptyRejections();
   const signals = [];
   for (const matched of matchedEvents) {
-    const { best } = pickTradeForEvent(matched, quotes, config, now, rejected);
+    const { best } = pickTradeForEvent(matched, quotes, config, now, rejected, existingByEvent[matched.event]);
     if (best) signals.push(best);
   }
   signals.sort((a, b) => b.edge - a.edge);

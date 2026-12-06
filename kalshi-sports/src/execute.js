@@ -8,7 +8,6 @@ import { clean, feePerContract, iso } from "./util.js";
 
 const OPEN_STATUSES = "('SUBMITTING','RESTING','PROCESSING','FILLED','PARTIAL_FILL','ERROR_UNCERTAIN')";
 const SPENT_STATUSES = "('SUBMITTING','RESTING','PROCESSING','FILLED','PARTIAL_FILL','NO_FILL','ERROR_UNCERTAIN')";
-const RETRYABLE_SKIP = /^(LIVE_PRICE_EXCEEDS_LIMIT|INSUFFICIENT_LIVE_LIQUIDITY|NO_FILL|KALSHI_HTTP_429|KALSHI_PUBLIC_HTTP_429)/;
 
 export async function spentToday(env, paper, now) {
   const row = await env.DB.prepare(`SELECT COALESCE(SUM(max_cost_dollars),0) AS spent FROM ${ORDERS}
@@ -29,30 +28,47 @@ async function paperBalance(env, config) {
   return config.paperBankrollDollars + Number(row?.pnl || 0) - open.cost;
 }
 
-// -> { outcome, bookSide } or null when the game is already handled
+// What each game already holds in this mode: open bets (and the outcomes they back), worst-case loss, attempts, last attempt.
+export async function eventPositions(env, paper, eventTickers) {
+  const out = {};
+  if (!eventTickers.length) return out;
+  const { results = [] } = await env.DB.prepare(`SELECT event_ticker,status,backs,max_loss_dollars,created_at FROM ${ORDERS}
+    WHERE paper=? AND event_ticker IN (${eventTickers.map(() => "?").join(",")})`).bind(paper ? 1 : 0, ...eventTickers).all();
+  for (const row of results) {
+    const e = (out[row.event_ticker] ||= { backs: [], positions: 0, attempts: 0, exposure: 0, lastAt: 0 });
+    e.attempts += 1;
+    e.lastAt = Math.max(e.lastAt, Date.parse(row.created_at));
+    if (OPEN_STATUSES.includes(`'${row.status}'`) || row.status === "CLAIMED") {
+      e.positions += 1;
+      e.exposure += Number(row.max_loss_dollars || 0);
+      if (row.backs && !e.backs.includes(row.backs)) e.backs.push(row.backs);
+    }
+  }
+  return out;
+}
+
+// -> { outcome, bookSide } or null when this attempt id is already taken
 async function claimSignal(env, signal, config, now) {
   const outcome = signal.direction;
   const bookSide = outcome === "yes" ? "bid" : "ask";
-  const existing = await env.DB.prepare(`SELECT status,error,attempts FROM ${ORDERS} WHERE capture_id=?`).bind(signal.capture_id).first();
-  let attempts = 1;
-  if (existing) {
-    const retryable = existing.status === "NO_FILL" || (existing.status === "SKIPPED" && RETRYABLE_SKIP.test(String(existing.error || "")));
-    if (!retryable) return null;
-    attempts = Number(existing.attempts || 1) + 1;
-    await env.DB.prepare(`DELETE FROM ${ORDERS} WHERE capture_id=? AND COALESCE(fill_count,0)=0 AND status IN ('SKIPPED','NO_FILL')`).bind(signal.capture_id).run();
-  }
   const result = await env.DB.prepare(`INSERT OR IGNORE INTO ${ORDERS}
-    (capture_id,paper,lane_id,event_ticker,ticker,game,team,start_time,outcome_side,book_side,signal_probability,signal_edge,
+    (capture_id,paper,lane_id,event_ticker,ticker,game,team,backs,start_time,outcome_side,book_side,signal_probability,signal_edge,
      signal_price_dollars,books,contracts,status,attempts,created_at,updated_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'CLAIMED',?,?,?)`).bind(
-    signal.capture_id, config.paper ? 1 : 0, signal.lane_id, signal.event_ticker, signal.ticker, signal.game, signal.team, signal.start_time,
-    outcome, bookSide, signal.probability, signal.edge, signal.ask, signal.books ?? null, config.contracts, attempts, iso(now), iso(now)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'CLAIMED',1,?,?)`).bind(
+    signal.capture_id, config.paper ? 1 : 0, signal.lane_id, signal.event_ticker, signal.ticker, signal.game, signal.team, signal.backs || null,
+    signal.start_time, outcome, bookSide, signal.probability, signal.edge, signal.ask, signal.books ?? null, config.contracts, iso(now), iso(now)
   ).run();
   if (Number(result.meta?.changes || 0) !== 1) return null;
   return { outcome, bookSide };
 }
 
 export async function executeSignal(env, config, signal, now = Date.now()) {
+  // re-check the game against the ledger right before betting (never two bets backing different outcomes)
+  const held = (await eventPositions(env, config.paper, [signal.event_ticker]))[signal.event_ticker];
+  if (held) {
+    if (held.backs.some((b) => b !== signal.backs)) return { captureId: signal.capture_id, status: "CONFLICTS_WITH_POSITION", holds: held.backs };
+    if (held.positions >= config.maxTradesPerEvent) return { captureId: signal.capture_id, status: "EVENT_MAX_TRADES" };
+  }
   const claim = await claimSignal(env, signal, config, now);
   if (!claim) return { captureId: signal.capture_id, status: "ALREADY_HANDLED" };
   let orderSubmissionStarted = false;
@@ -72,8 +88,14 @@ export async function executeSignal(env, config, signal, now = Date.now()) {
     if (liveAsk > approvedPrice + 1e-9) throw new Error(`LIVE_PRICE_EXCEEDS_LIMIT:${liveAsk.toFixed(4)}>${approvedPrice.toFixed(4)}`);
     const available = availableAtOrBelow(quote, claim.outcome, approvedPrice);
     if (available < 1) throw new Error(`INSUFFICIENT_LIVE_LIQUIDITY:${available.toFixed(2)}/${config.contracts}`);
-    const contracts = Math.max(1, Math.min(config.contracts, Math.floor(available + 1e-9)));
+    // worst case per contract = price + taker fee. Cap one bet at maxBetDollars and the whole game at maxLossPerEventDollars.
+    const unitLoss = approvedPrice + feePerContract(approvedPrice, 1, config.feeRate);
+    const gameRoom = config.maxLossPerEventDollars - (held?.exposure || 0);
+    const capped = Math.floor(Math.min(config.maxBetDollars, gameRoom) / unitLoss + 1e-9);
+    if (capped < 1) throw new Error(`EVENT_LOSS_CAP:room ${gameRoom.toFixed(2)} < ${unitLoss.toFixed(2)}`);
+    const contracts = Math.max(1, Math.min(config.contracts, capped, Math.floor(available + 1e-9)));
     const maxCost = contracts * approvedPrice;
+    const maxLoss = Math.round(contracts * unitLoss * 100) / 100;
 
     const [balance, daily, open] = await Promise.all([
       config.paper ? paperBalance(env, config) : kalshiRequest(config, "GET", "/portfolio/balance").then((b) => Number(b.balance_dollars ?? Number(b.balance) / 100)),
@@ -86,24 +108,24 @@ export async function executeSignal(env, config, signal, now = Date.now()) {
 
     if (config.paper) {
       // simulated taker fill at the live ask, Kalshi taker fee, no maker step (conservative)
-      const fee = feePerContract(liveAsk, contracts, config.feeRate);
+      const fee = feePerContract(liveAsk, contracts, config.feeRate) * contracts;
       await updateOrder(env, signal.capture_id, {
         status: "FILLED", submitted_at: iso(), approved_price_dollars: approvedPrice, live_outcome_price_dollars: liveAsk,
-        max_cost_dollars: maxCost, contracts, fill_count: contracts, average_fill_price_dollars: liveAsk, average_fee_paid_dollars: fee,
+        max_cost_dollars: maxCost, max_loss_dollars: Math.round((contracts * liveAsk + fee) * 100) / 100, contracts, fill_count: contracts, average_fill_price_dollars: liveAsk, average_fee_paid_dollars: fee / contracts,
         error: contracts < config.contracts ? clean(`paper: only ${contracts} of ${config.contracts} on offer at <= ${approvedPrice.toFixed(2)}`) : null
       });
       return { captureId: signal.capture_id, ticker: signal.ticker, outcome: claim.outcome, status: "FILLED", filled: contracts, price: liveAsk, paper: true };
     }
 
     if (config.makerFirst) {
-      const maker = await postMakerOrder(env, config, signal, claim, contracts, approvedPrice, liveAsk, quote, market, maxCost);
+      const maker = await postMakerOrder(env, config, signal, claim, contracts, approvedPrice, liveAsk, quote, market, maxCost, maxLoss);
       if (maker) return maker;
     }
     const bookPrice = claim.outcome === "yes" ? approvedPrice : 1 - approvedPrice;
     const clientOrderId = crypto.randomUUID();
     await updateOrder(env, signal.capture_id, {
       status: "SUBMITTING", submitted_at: iso(), live_outcome_price_dollars: liveAsk, approved_price_dollars: approvedPrice,
-      max_cost_dollars: maxCost, contracts, client_order_id: clientOrderId
+      max_cost_dollars: maxCost, max_loss_dollars: maxLoss, contracts, client_order_id: clientOrderId
     });
     orderSubmissionStarted = true;
     const order = await kalshiRequest(config, "POST", ORDER_PATH, {
@@ -127,7 +149,7 @@ export async function executeSignal(env, config, signal, now = Date.now()) {
   }
 }
 
-async function postMakerOrder(env, config, signal, claim, contracts, approvedPrice, liveAsk, quote, market, maxCost) {
+async function postMakerOrder(env, config, signal, claim, contracts, approvedPrice, liveAsk, quote, market, maxCost, maxLoss) {
   const bid = claim.outcome === "yes" ? quote.yesBid : quote.noBid; // best bid for our outcome
   if (!(bid > 0.01 && bid < liveAsk - 0.005 && bid <= approvedPrice + 1e-9)) return null; // no spread to save
   const latestExpiry = Math.min(Date.parse(market.close_time), Date.parse(signal.start_time)) - (config.minSecondsToClose + 60) * 1e3;
@@ -139,7 +161,7 @@ async function postMakerOrder(env, config, signal, claim, contracts, approvedPri
   const clientOrderId = crypto.randomUUID();
   await updateOrder(env, signal.capture_id, {
     status: "SUBMITTING", submitted_at: iso(), live_outcome_price_dollars: liveAsk, approved_price_dollars: approvedPrice,
-    max_cost_dollars: maxCost, contracts, client_order_id: clientOrderId, maker_price_dollars: makerPrice
+    max_cost_dollars: maxCost, max_loss_dollars: maxLoss, contracts, client_order_id: clientOrderId, maker_price_dollars: makerPrice
   });
   let order;
   try {

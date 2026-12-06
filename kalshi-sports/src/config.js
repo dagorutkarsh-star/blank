@@ -48,15 +48,22 @@ export function configFromEnv(env) {
     feeRate: clamp(numberOr(env.SPORTS_FEE_RATE, 0.07), 0, 0.2),
 
     // --- sizing & risk ---
+    // each bet costs about SPORTS_BET_DOLLARS (0 = use SPORTS_ORDER_CONTRACTS), and never more than SPORTS_MAX_BET_DOLLARS
+    betDollars: clamp(numberOr(env.SPORTS_BET_DOLLARS, 50), 0, 1e6),
+    maxBetDollars: clamp(numberOr(env.SPORTS_MAX_BET_DOLLARS, 50), 1, 1e6),
     contracts: Math.max(1, Math.floor(numberOr(env.SPORTS_ORDER_CONTRACTS, 5))),
+    // several bets per game are allowed, all on the same outcome; the most a game can lose (cost + fees of all its bets)
+    maxLossPerEventDollars: clamp(numberOr(env.SPORTS_MAX_LOSS_PER_EVENT_DOLLARS, 200), 1, 1e7),
+    maxTradesPerEvent: clamp(Math.floor(numberOr(env.SPORTS_MAX_TRADES_PER_EVENT, 4)), 1, 50),
+    eventCooldownSeconds: clamp(Math.floor(numberOr(env.SPORTS_EVENT_COOLDOWN_SECONDS, 600)), 0, 86400),
     ladder: String(env.SPORTS_LADDER || "").split(",").map((v) => Math.floor(Number(v.trim()))).filter((v) => Number.isFinite(v) && v >= 1),
-    dailyMaxCostDollars: clamp(numberOr(env.SPORTS_DAILY_MAX_COST_DOLLARS, 25), 1, 1e6),
-    dailyLossLimitDollars: clamp(numberOr(env.SPORTS_DAILY_LOSS_LIMIT_DOLLARS, 10), 0, 1e6),
-    maxTotalLossDollars: clamp(numberOr(env.SPORTS_MAX_TOTAL_LOSS_DOLLARS, 75), 0, 1e7),
+    dailyMaxCostDollars: clamp(numberOr(env.SPORTS_DAILY_MAX_COST_DOLLARS, 1000), 1, 1e6),
+    dailyLossLimitDollars: clamp(numberOr(env.SPORTS_DAILY_LOSS_LIMIT_DOLLARS, 500), 0, 1e6),
+    maxTotalLossDollars: clamp(numberOr(env.SPORTS_MAX_TOTAL_LOSS_DOLLARS, 2000), 0, 1e7),
     cashReserveDollars: clamp(numberOr(env.SPORTS_CASH_RESERVE_DOLLARS, 5), 0, 1e6),
-    maxOrdersPerRun: clamp(Math.floor(numberOr(env.SPORTS_MAX_ORDERS_PER_RUN, 2)), 1, 10),
-    maxOpenPositions: clamp(Math.floor(numberOr(env.SPORTS_MAX_OPEN_POSITIONS, 6)), 1, 100),
-    paperBankrollDollars: clamp(numberOr(env.SPORTS_PAPER_BANKROLL_DOLLARS, 200), 1, 1e7),
+    maxOrdersPerRun: clamp(Math.floor(numberOr(env.SPORTS_MAX_ORDERS_PER_RUN, 3)), 1, 10),
+    maxOpenPositions: clamp(Math.floor(numberOr(env.SPORTS_MAX_OPEN_POSITIONS, 40)), 1, 100),
+    paperBankrollDollars: clamp(numberOr(env.SPORTS_PAPER_BANKROLL_DOLLARS, 5000), 1, 1e7),
 
     // --- execution ---
     makerFirst: String(env.SPORTS_MAKER_FIRST ?? "true").toLowerCase() !== "false",
