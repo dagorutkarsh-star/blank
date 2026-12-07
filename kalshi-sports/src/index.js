@@ -9,6 +9,7 @@ import { lossGuard, notify, settleOrders, sizeNextTrade } from "./settle.js";
 import { exitLabReport, monitorPositions, runExitLab } from "./exits.js";
 import { emptyRejections, eventsInWindow, pickTrades } from "./strategy.js";
 import { clean, iso } from "./util.js";
+import { dashboardHtml } from "./dashboard.js";
 
 const MAX_BOOKS_PER_RUN = 40; // order-book fetches per minute, across sports
 
@@ -139,7 +140,24 @@ async function statusReport(env) {
       average_fill_price_dollars,signal_probability,signal_edge,status,error,exit_contracts,exit_price_dollars,exit_reason,market_result,
       realized_pnl_dollars,hold_pnl_dollars,would_pnl_dollars,created_at
     FROM ${ORDERS} ORDER BY created_at DESC LIMIT 25`).all();
+  // open positions with the latest mark: unrealized P/L at the current bid (what selling now would book, before the sale fee)
+  let open = [];
+  try {
+    ({ results: open = [] } = await env.DB.prepare(`SELECT o.capture_id,o.game,o.team,o.ticker,o.outcome_side,o.fill_count,o.exit_contracts,
+        o.average_fill_price_dollars AS entry,o.average_fee_paid_dollars AS entry_fee,o.max_loss_dollars,o.start_time,o.status,
+        m.bid,m.p,m.game_status,m.period,m.lead,m.ts AS marked_at
+      FROM ${ORDERS} o LEFT JOIN sports_marks m ON m.capture_id=o.capture_id AND m.ts=(SELECT MAX(ts) FROM sports_marks WHERE capture_id=o.capture_id)
+      WHERE o.paper=? AND o.market_result IS NULL AND o.status IN ('FILLED','PARTIAL_FILL') ORDER BY o.start_time ASC`).bind(config.paper ? 1 : 0).all());
+    open = open.map((r) => {
+      const held = Number(r.fill_count) - Number(r.exit_contracts || 0);
+      return { ...r, held, unrealized: r.bid > 0 ? Math.round(held * (r.bid - r.entry - Number(r.entry_fee || 0)) * 100) / 100 : null };
+    });
+  } catch {}
   return {
+    settings: { betDollars: config.betDollars, maxBetDollars: config.maxBetDollars, maxLossPerEventDollars: config.maxLossPerEventDollars,
+      maxTradesPerEvent: config.maxTradesPerEvent, paperBankrollDollars: config.paperBankrollDollars, dailyLossLimitDollars: config.dailyLossLimitDollars,
+      maxTotalLossDollars: config.maxTotalLossDollars, sports: config.sports.map((s) => s.oddsKey), oddsKeySet: Boolean(config.oddsApiKey) },
+    open,
     mode: !config.enabled ? "DISABLED" : config.paper ? "PAPER" : liveOrdersAllowed(config) ? "LIVE" : "LOCKED",
     paper: await summary(1), live: await summary(0),
     guard: await lossGuard(env, config),
@@ -166,7 +184,13 @@ const json = (body, status = 200) => Response.json(body, { status, headers: { "C
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (url.pathname === "/") return json({ service: "kalshi-sports-auto", endpoints: ["GET /status", "GET /scan", "GET /exits", "POST /run"], auth: "Authorization: Bearer <ADMIN_TOKEN>" });
+    if (url.pathname === "/dashboard" || url.pathname === "/") {
+      // the page itself holds no data; it asks for the admin token and calls /status with it
+      return new Response(dashboardHtml(), { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
+        "Content-Security-Policy": "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'",
+        "Referrer-Policy": "no-referrer" } });
+    }
+    if (url.pathname === "/api") return json({ service: "kalshi-sports-auto", endpoints: ["GET /status", "GET /scan", "GET /exits", "POST /run"], auth: "Authorization: Bearer <ADMIN_TOKEN>" });
     if (!(await authorized(request, env))) return json({ error: "UNAUTHORIZED" }, 401);
     try {
       if (url.pathname === "/status" && request.method === "GET") return json(await statusReport(env));

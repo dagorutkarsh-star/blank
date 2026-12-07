@@ -75,7 +75,9 @@ wrangler secret put ADMIN_TOKEN                # any long random string
 wrangler deploy
 ```
 
-Check it:
+Dashboard: `https://kalshi-sports-auto.<you>.workers.dev/dashboard` (enter the ADMIN_TOKEN once; it is kept in that browser).
+
+Or check the JSON directly:
 
 ```bash
 curl -H "Authorization: Bearer $ADMIN_TOKEN" https://kalshi-sports-auto.<you>.workers.dev/scan     # what qualifies right now

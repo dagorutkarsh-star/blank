@@ -212,7 +212,7 @@ export async function exitLabReport(env, config) {
   const lab = await loadState(env, LAB_KEY);
   const policy = await activePolicy(env, config);
   const describe = (rules) => rules.map((r) => ({ id: ruleId(r), label: ruleLabel(r) }));
-  if (!lab) return { active: { take: describe(policy.take), stop: describe(policy.stop) }, trades: 0 };
+  if (!lab) return { active: { take: describe(policy.take), stop: describe(policy.stop), stopMode: config.stopMode }, trades: 0, needTradesToLearn: config.stopLearnMinTrades };
   const rows = Object.entries(lab.candidates).map(([id, c]) => {
     const { mean, se } = stats(c);
     return { id, label: ruleLabel(c.rule), type: STOP_KINDS.has(c.rule.kind) ? "stop" : "take", trades: c.n,
