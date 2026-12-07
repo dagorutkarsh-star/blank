@@ -58,8 +58,16 @@ export async function settleOrders(env, now = Date.now(), limit = 15) {
   for (const order of results) {
     try {
       const market = await publicMarket(order.ticker);
-      const result = String(market?.result || "").toLowerCase();
-      if (result !== "yes" && result !== "no") {
+      let result = String(market?.result || "").toLowerCase();
+      // a tie settles every team market at a fixed value (e.g. $0.50) instead of yes/no
+      const svRaw = market?.settlement_value_dollars ?? (market?.settlement_value !== undefined && market?.settlement_value !== null ? Number(market.settlement_value) / 100 : null);
+      const settledStatus = ["finalized", "settled", "determined"].includes(String(market?.status));
+      let yesValue = result === "yes" ? 1 : result === "no" ? 0 : null;
+      if (yesValue === null && settledStatus && svRaw !== null && svRaw !== "" && Number.isFinite(Number(svRaw))) {
+        yesValue = Number(svRaw);
+        result = `split_${Math.round(yesValue * 100)}`;
+      }
+      if (yesValue === null) {
         if (["finalized", "settled", "determined"].includes(String(market?.status)) && Date.parse(market.close_time) < now - 864e5) {
           // void: stakes are refunded, so only money already made or lost by selling counts
           const sold = Number(order.exit_contracts || 0);
@@ -69,7 +77,7 @@ export async function settleOrders(env, now = Date.now(), limit = 15) {
         }
         continue;
       }
-      const payout = result === order.outcome_side ? 1 : 0;
+      const payout = order.outcome_side === "yes" ? yesValue : 1 - yesValue;
       const filled = Number(order.fill_count || 0);
       if (filled > 0) {
         const price = Number(order.average_fill_price_dollars ?? order.live_outcome_price_dollars);

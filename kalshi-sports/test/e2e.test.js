@@ -257,3 +257,44 @@ test("no Odds API credits are spent when no game is near its trading window", as
   assert.equal(state.calls.filter((u) => u.includes("the-odds-api")).length, 0, JSON.stringify(state.calls));
   assert.equal(r.sports[0].gamesNearWindow, 0);
 });
+
+test("an NFL tie settles at the market's settlement value ($0.50), not as a loss", async () => {
+  const state = { calls: [] };
+  const base = mockFetch(state);
+  globalThis.fetch = base;
+  const env = { DB: fakeD1(), SPORTS_TRADING_ENABLED: "true", ODDS_API_KEY: "test" };
+  const bought = (await runAutoTrading(env, NOW)).orders[0];
+  globalThis.fetch = async (input, init) => String(input).includes("/markets/KXNFLGAME-26DEC07KCBUF-BUF") && !String(input).includes("orderbook")
+    ? new Response(JSON.stringify({ market: { status: "finalized", result: "", settlement_value_dollars: "0.5000", close_time: "2026-12-08T04:00:00Z" } }), { status: 200 })
+    : base(input, init);
+  const settled = await settleOrders(env, Date.parse(START) + 4 * 36e5);
+  const n = bought.filled, feeIn = Math.ceil(0.07 * n * 0.66 * 0.34 * 100 - 1e-9) / 100;
+  assert.equal(settled[0].result, "split_50");
+  assert.ok(Math.abs(settled[0].pnl - (n * (0.5 - 0.66) - feeIn)) < 1e-6, `pnl ${settled[0].pnl}`);
+});
+
+test("live markets: prices, fair value from cache (no credits), edge, bot bets", async () => {
+  const state = { calls: [] };
+  const base = mockFetch(state);
+  const mk = (t, team, yb, ya) => ({ event_ticker: "KXNFLGAME-26DEC07KCBUF", ticker: t, yes_sub_title: team, status: "active", expected_expiration_time: "2026-12-07T21:00:00Z",
+    yes_bid_dollars: yb, yes_ask_dollars: ya, no_bid_dollars: (1 - Number(ya)).toFixed(4), no_ask_dollars: (1 - Number(yb)).toFixed(4), yes_bid_size_fp: "100", yes_ask_size_fp: "80",
+    last_price_dollars: ya, previous_price_dollars: "0.6000", volume_24h_fp: "12000", open_interest_fp: "50000" });
+  globalThis.fetch = async (input, init) => String(input).includes("/markets?series_ticker=KXNFLGAME")
+    ? new Response(JSON.stringify({ markets: [mk("KXNFLGAME-26DEC07KCBUF-BUF", "Buffalo", "0.6400", "0.6600"), mk("KXNFLGAME-26DEC07KCBUF-KC", "Kansas City", "0.3400", "0.3600")], cursor: "" }), { status: 200 })
+    : base(input, init);
+  const env = { DB: fakeD1(), SPORTS_TRADING_ENABLED: "true", ODDS_API_KEY: "test", SPORTS_MAP: "americanfootball_nfl:KXNFLGAME" };
+  await runAutoTrading(env, NOW); // fills the odds cache and places a paper bet
+  const before = state.calls.filter((u) => u.includes("the-odds-api")).length;
+  const { liveMarkets } = await import("../src/live.js");
+  const r = await liveMarkets(env, configFromEnv(env), async (k, a, load) => load(), NOW + 60e3);
+  assert.equal(state.calls.filter((u) => u.includes("the-odds-api")).length, before, "live view never spends odds credits");
+  const g = r.games[0];
+  assert.equal(g.sides.length, 2);
+  const buf = g.sides.find((s) => s.team === "Buffalo");
+  assert.equal(buf.yesAsk, 0.66);
+  assert.ok(buf.fair > 0.71 && buf.fair < 0.73);
+  assert.equal(g.best.side, "YES");
+  assert.equal(g.best.team, "Buffalo");
+  assert.ok(g.best.edge > 0.02);
+  assert.equal(g.bets.n, 1);
+});

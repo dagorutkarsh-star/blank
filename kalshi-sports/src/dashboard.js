@@ -35,6 +35,10 @@ export function dashboardHtml() {
   form { display:flex; gap:8px; } input { flex:1; padding:9px 10px; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--text); }
   button { padding:8px 12px; border-radius:8px; border:1px solid var(--line); background:var(--panel); color:var(--text); cursor:pointer; }
   button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  .dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--neg); margin-right:6px; animation:pulse 1.6s infinite; }
+  @keyframes pulse { 50% { opacity:.3; } }
+  td.team { font-weight:600; }
+  tr.gap td { border-bottom:2px solid var(--line); }
   .right { margin-left:auto; display:flex; gap:8px; align-items:center; }
   #login { max-width:460px; margin:12vh auto; }
 </style>
@@ -56,7 +60,9 @@ export function dashboardHtml() {
   <main>
     <div id="alerts"></div>
     <div class="tiles" id="tiles"></div>
+    <section><h2>Live Kalshi markets <span class="muted" id="liveAt" style="text-transform:none;letter-spacing:0;font-weight:400"></span></h2><div class="scroll" id="live"></div></section>
     <section><h2>Open positions</h2><div class="scroll" id="open"></div></section>
+    <section><h2>Kalshi account (live, read-only)</h2><div class="scroll" id="account"></div></section>
     <div class="grid2">
       <section><h2>Last run</h2><div id="run"></div></section>
       <section><h2>Exits</h2><div id="exitsActive"></div></section>
@@ -156,14 +162,79 @@ function render(d) {
   ], (ex.candidates || []), "The lab starts scoring once paper trades settle.");
 }
 
+const up = (v) => v === null || v === undefined ? "" : v > 0 ? '<span class="pos">▲' + Math.round(v * 100) + "</span>" : v < 0 ? '<span class="neg">▼' + Math.round(-v * 100) + "</span>" : '<span class="muted">0</span>';
+const qty = (v) => v === null || v === undefined ? "" : '<span class="muted">×' + (v >= 1e6 ? (v / 1e6).toFixed(1) + "M" : v >= 1000 ? (v / 1000).toFixed(1) + "k" : Math.round(v)) + "</span>";
+const big = (v) => v === null || v === undefined ? "–" : v >= 1e6 ? (v / 1e6).toFixed(1) + "M" : v >= 1000 ? (v / 1000).toFixed(1) + "k" : String(Math.round(v));
+
+function gameStatus(g) {
+  const L = g.live;
+  if (L && L.status && L.status !== "scheduled") {
+    const per = L.period ? (L.periodType ? L.periodType.charAt(0).toUpperCase() : "") + L.period : "";
+    return '<span class="dot"></span><b>' + esc(L.away ?? "") + "–" + esc(L.home ?? "") + "</b> " + esc([L.status === "inprogress" ? "" : L.status, per, L.clock].filter(Boolean).join(" ")) +
+      (L.title ? '<br><span class="muted">' + esc(L.title) + "</span>" : "");
+  }
+  const t = new Date(g.start), mins = Math.round((t - Date.now()) / 6e4);
+  return when(g.start) + '<br><span class="muted">' + (mins > 0 ? (mins < 120 ? "in " + mins + " min" : "in " + Math.round(mins / 60) + " h") : "started") + "</span>";
+}
+
+function renderLive(d) {
+  $("liveAt").textContent = "· updated " + new Date(d.at).toLocaleTimeString() + " · refreshes every 10s";
+  const rows = [];
+  for (const g of d.games || []) {
+    g.sides.forEach((s, i) => {
+      const last = i === g.sides.length - 1;
+      rows.push("<tr" + (last ? ' class="gap"' : "") + ">" +
+        (i === 0 ? '<td rowspan="' + g.sides.length + '">' + gameStatus(g) + "</td>" : "") +
+        '<td class="team">' + esc(s.team) + "</td>" +
+        "<td>" + cents(s.yesBid) + " " + qty(s.yesBidSize) + "</td><td>" + cents(s.yesAsk) + " " + qty(s.yesAskSize) + "</td>" +
+        "<td>" + cents(s.last) + " " + up(s.last !== null && s.previous !== null ? s.last - s.previous : null) + "</td>" +
+        "<td>" + (s.fair !== undefined && s.fair !== null ? pct(s.fair) : '<span class="muted">–</span>') + "</td>" +
+        (i === 0 ? '<td rowspan="' + g.sides.length + '">' + (g.best ? (g.best.edge > 0 ? '<span class="pos">+' : '<span class="muted">') + (g.best.edge * 100).toFixed(1) + "¢</span> " +
+          '<span class="muted">' + esc(g.best.side + " " + g.best.team) + " @ " + cents(g.best.ask) + "</span>" : '<span class="muted">' + (g.matched ? "no odds yet" : "not matched") + "</span>") +
+          (g.oddsAgeMin !== null && g.oddsAgeMin !== undefined ? '<br><span class="muted">odds ' + (g.oddsAgeMin < 120 ? g.oddsAgeMin + " min" : Math.round(g.oddsAgeMin / 60) + " h") + " old</span>" : "") + "</td>" : "") +
+        "<td>" + big(s.volume24h) + "</td><td>" + big(s.openInterest) + "</td>" +
+        (i === 0 ? '<td rowspan="' + g.sides.length + '">' + (g.bets ? g.bets.n + " bet" + (g.bets.n > 1 ? "s" : "") + '<br><span class="muted">' + money(g.bets.risk) + " at risk</span>" : '<span class="muted">–</span>') + "</td>" : "") +
+        "</tr>");
+    });
+  }
+  const errs = (d.errors || []).map((e) => '<p class="neg">' + esc(e.sport + ": " + e.error) + "</p>").join("");
+  $("live").innerHTML = errs + (rows.length ? "<table><thead><tr><th>When</th><th>Team (YES)</th><th>Bid</th><th>Ask</th><th>Last · day</th><th>Books' fair</th><th>Best edge now</th><th>24h vol</th><th>Open int.</th><th>Bot</th></tr></thead><tbody>" + rows.join("") + "</tbody></table>"
+    : '<p class="muted">No open games in the next 8 days.</p>');
+  if (d.account) renderAccount(d.account);
+}
+
+function renderAccount(a) {
+  if (!a.connected) { $("account").innerHTML = '<p class="muted">Not connected. Add the <code>KALSHI_LIVE_KEY_ID</code> and <code>KALSHI_LIVE_PRIVATE_KEY</code> secrets in Cloudflare to see your live Kalshi balance, positions and orders here. While paper mode is on, the bot only reads; it places no orders.</p>'; return; }
+  if (a.error) { $("account").innerHTML = '<p class="neg">Kalshi account error: ' + esc(a.error) + "</p>"; return; }
+  $("account").innerHTML = '<div class="tiles" style="margin-bottom:12px"><div class="tile"><div class="k">Cash balance</div><div class="v">' + money(a.balance) + '</div></div><div class="tile"><div class="k">Positions value</div><div class="v">' + money(a.portfolioValue) + '</div></div><div class="tile"><div class="k">Open positions</div><div class="v">' + a.positions.length + '</div></div><div class="tile"><div class="k">Resting orders</div><div class="v">' + a.resting.length + "</div></div></div>" +
+    table([["Market", (r) => esc(r.ticker)], ["Holding", (r) => (r.position > 0 ? "YES ×" + r.position : "NO ×" + -r.position)], ["Cost", (r) => money(r.exposure)], ["Realized", (r) => signed(r.realizedPnl)], ["Fees", (r) => money(r.fees)]], a.positions, "No positions on Kalshi.") +
+    (a.resting.length ? '<p class="muted" style="margin:12px 0 4px">Resting orders</p>' + table([["Market", (r) => esc(r.ticker)], ["Order", (r) => esc(r.action + " " + r.side)], ["Left", (r) => r.remaining], ["Price", (r) => cents(r.price)], ["Placed", (r) => when(r.created)]], a.resting, "") : "");
+}
+
+let liveTimer = null, liveTicks = 0;
+async function loadLive() {
+  const withAccount = liveTicks++ % 3 === 0; // account every 30s, markets every 10s
+  const res = await fetch("/live" + (withAccount ? "" : "?account=0"), { headers: { Authorization: "Bearer " + token }, cache: "no-store" });
+  if (res.status === 401) return;
+  const d = await res.json();
+  if (d.error) throw new Error(d.error);
+  renderLive(d);
+}
+
 function showLogin(failed) {
   $("app").hidden = true; $("login").hidden = false; $("loginErr").hidden = !failed;
   if (timer) clearInterval(timer);
+  if (liveTimer) clearInterval(liveTimer);
 }
 $("loginForm").addEventListener("submit", (e) => { e.preventDefault(); token = $("token").value.trim(); localStorage.setItem("ksb_token", token); start(); });
 $("logout").addEventListener("click", () => { localStorage.removeItem("ksb_token"); token = ""; showLogin(false); });
 $("refresh").addEventListener("click", () => load().catch((e) => alert(e.message)));
-function start() { load().catch((e) => { $("alerts").innerHTML = '<div class="alert">' + esc(e.message) + "</div>"; }); if (timer) clearInterval(timer); timer = setInterval(() => load().catch(() => {}), 30000); }
+function start() {
+  load().catch((e) => { $("alerts").innerHTML = '<div class="alert">' + esc(e.message) + "</div>"; });
+  if (timer) clearInterval(timer); timer = setInterval(() => load().catch(() => {}), 30000);
+  liveTicks = 0; loadLive().catch((e) => { $("live").innerHTML = '<p class="neg">' + esc(e.message) + "</p>"; });
+  if (liveTimer) clearInterval(liveTimer); liveTimer = setInterval(() => { if (!document.hidden) loadLive().catch(() => {}); }, 10000);
+}
 if (token) start(); else showLogin(false);
 </script>
 </body>

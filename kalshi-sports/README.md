@@ -77,6 +77,15 @@ wrangler deploy
 
 Dashboard: `https://kalshi-sports-auto.<you>.workers.dev/dashboard` (enter the ADMIN_TOKEN once; it is kept in that browser).
 
+The dashboard has a **Live Kalshi markets** table that refreshes every 10 s. It lists every open game in the configured series for the next 8 days, with:
+- live bid and ask with their sizes, the last trade and the change on the day
+- 24h volume and open interest
+- the sportsbook fair value, read from cached odds so it never spends Odds API credits, and the best edge available right now
+- the live score and clock (from Kalshi milestones) for games in progress
+- the bot's own bets on each game
+
+With `KALSHI_LIVE_KEY_ID` and `KALSHI_LIVE_PRIVATE_KEY` set, it also shows your **live Kalshi account**: cash, positions and resting orders. This is read-only, and paper mode still places no orders. The data is served by `GET /live` (bearer token).
+
 Or check the JSON directly:
 
 ```bash

@@ -10,6 +10,7 @@ import { exitLabReport, monitorPositions, runExitLab } from "./exits.js";
 import { emptyRejections, eventsInWindow, pickTrades } from "./strategy.js";
 import { clean, iso } from "./util.js";
 import { dashboardHtml } from "./dashboard.js";
+import { liveAccount, liveMarkets } from "./live.js";
 
 const MAX_BOOKS_PER_RUN = 40; // order-book fetches per minute, across sports
 
@@ -214,6 +215,16 @@ export default {
         return json(await scan(env, configFromEnv(env)));
       }
       if (url.pathname === "/run" && request.method === "POST") return json(await runAutoTrading(env));
+      if (url.pathname === "/live" && request.method === "GET") {
+        // live Kalshi markets + account (read-only); cached ~5s so several open dashboards don't multiply calls
+        await ensureSchema(env);
+        const config = configFromEnv(env);
+        const [markets, account] = await Promise.all([
+          liveMarkets(env, config, (k, age, load) => cached(env, k, age, load)),
+          url.searchParams.get("account") === "0" ? null : liveAccount(config)
+        ]);
+        return json({ ...markets, account });
+      }
       if (url.pathname === "/exits" && request.method === "GET") { await ensureSchema(env); return json(await exitLabReport(env, configFromEnv(env))); }
     } catch (error) {
       return json({ error: clean(error.message) }, 500);
