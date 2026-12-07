@@ -70,9 +70,9 @@ SPORTS_MAKER_WAIT_SECONDS = "240"
 SPORTS_MAKER_IMPROVE_CENTS = "1"
 
 # ---- odds feed ----
-ODDS_REGIONS = "us,eu"
-ODDS_REFRESH_SECONDS = "900"
-ODDS_MAX_AGE_SECONDS = "1200"
+ODDS_REGIONS = "eu"                 # Pinnacle + Betfair live here; each region costs 1 credit per refresh
+ODDS_REFRESH_SECONDS = "1800"
+ODDS_MAX_AGE_SECONDS = "2400"
 
 # Secrets (wrangler secret put ...): ODDS_API_KEY, ADMIN_TOKEN,
 # KALSHI_LIVE_KEY_ID, KALSHI_LIVE_PRIVATE_KEY (live mode only), NTFY_TOPIC (optional alerts)

@@ -25,6 +25,19 @@ async function cached(env, key, maxAgeMs, load) {
 }
 const SIX_HOURS = 6 * 36e5;
 
+// Kalshi game markets expire ~3h after the start (expected_expiration_time); count games starting inside
+// [now + minMinutesToStart - 1h, now + maxHoursToStart + 1h] (1h slack each way, since the 3h is an estimate).
+export function gamesNearWindow(markets, config, now = Date.now()) {
+  const events = new Set();
+  for (const m of markets) {
+    const exp = Date.parse(m.expected_expiration_time || m.occurrence_datetime || "");
+    if (!(exp > 0)) { events.add(m.event_ticker); continue; } // unknown: assume it may be near
+    const start = exp - 3 * 36e5;
+    if (start >= now + (config.minMinutesToStart - 60) * 6e4 && start <= now + (config.maxHoursToStart + 1) * 36e5) events.add(m.event_ticker);
+  }
+  return events.size;
+}
+
 // Scan every configured sport: odds -> Kalshi markets -> match -> order books -> qualifying trades.
 export async function scan(env, config, now = Date.now()) {
   const signals = [], sports = [];
@@ -33,9 +46,10 @@ export async function scan(env, config, now = Date.now()) {
   for (const sport of config.sports) {
     const report = { sport: sport.oddsKey, series: sport.series };
     try {
-      const [{ games, fetchedAt, cached: oddsCached }, markets, fees] = await Promise.all([
-        oddsForSport(env, config, sport.oddsKey, now), seriesMarkets(sport.series), cached(env, `fees:${sport.series}`, SIX_HOURS, () => seriesFees(sport.series))
-      ]);
+      const [markets, fees] = await Promise.all([seriesMarkets(sport.series), cached(env, `fees:${sport.series}`, SIX_HOURS, () => seriesFees(sport.series))]);
+      // Odds API credits are spent only when some game of this series is close to its trading window
+      const nearWindow = gamesNearWindow(markets, config, now);
+      const { games, fetchedAt, cached: oddsCached } = await oddsForSport(env, config, sport.oddsKey, now, { cacheOnly: nearWindow === 0 });
       // fees from the series itself (sports: quadratic_with_maker_fees x multiplier); unknown structures are not traded
       if (!["quadratic", "quadratic_with_maker_fees"].includes(fees.feeType)) throw new Error(`UNSUPPORTED_FEE_TYPE:${fees.feeType}`);
       const sportConfig = { ...config, feeRate: config.feeRate * fees.multiplier };
@@ -60,7 +74,7 @@ export async function scan(env, config, now = Date.now()) {
       signals.push(...picked.signals.map((s) => ({ ...s, sport_key: sport.oddsKey, fee_rate: sportConfig.feeRate,
         milestone_id: milestoneOf[s.event_ticker]?.id || null, milestone_type: milestoneOf[s.event_ticker]?.type || null })));
       Object.assign(report, {
-        oddsFetchedAt: fetchedAt, oddsCached, fees, startMismatch, games: games.length, kalshiEvents: matched.length + unmatched.length,
+        oddsFetchedAt: fetchedAt, oddsCached, gamesNearWindow: nearWindow, fees, startMismatch, games: games.length, kalshiEvents: matched.length + unmatched.length,
         matched: matched.length, inWindow: inWindow.length, qualified: picked.signals.length,
         unmatched: unmatched.slice(0, 5)
       });

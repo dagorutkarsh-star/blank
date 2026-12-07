@@ -84,7 +84,7 @@ curl -H "Authorization: Bearer $ADMIN_TOKEN" https://kalshi-sports-auto.<you>.wo
 curl -H "Authorization: Bearer $ADMIN_TOKEN" https://kalshi-sports-auto.<you>.workers.dev/status   # paper/live P&L, last run, recent trades
 ```
 
-**Odds API budget:** each refresh costs `regions × 1` credits per sport. The defaults (2 regions, 3 sports, every 15 min) use about 17k credits/month, so you need a paid plan. On the free 500 credits/month, set `ODDS_REGIONS=eu` (Pinnacle is in `eu`), use 1 sport and `ODDS_REFRESH_SECONDS=7200` (about 360 credits/month).
+**Odds API budget:** odds are fetched for a sport only while one of its Kalshi games is within ~9 h of the start (judged from `expected_expiration_time`, no extra calls). Open bets are valued from cached odds only. With `ODDS_REGIONS=eu` (1 credit per refresh, and that region includes Pinnacle and Betfair) and a 30-min refresh, a sport costs about 2 credits per hour while it has games coming up. That works out to roughly 300 credits/month for NFL and about 800 each for NBA and NHL. The free 500-credit plan fits NFL alone; all three need the 20K plan.
 
 Sports are configured in `SPORTS_MAP` as `<odds-api sport key>:<Kalshi series>` pairs. These pairs have been checked against live Kalshi markets: `americanfootball_nfl:KXNFLGAME`, `basketball_nba:KXNBAGAME`, `icehockey_nhl:KXNHLGAME`, `americanfootball_ncaaf:KXNCAAFGAME`, `basketball_ncaab:KXNCAAMBGAME`. `KXMLBGAME` is out of season (no open markets right now).
 

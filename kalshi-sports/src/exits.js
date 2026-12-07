@@ -238,7 +238,7 @@ function sellable(quote, outcome, floor) {
 async function fairForPosition(env, config, row, cache) {
   if (!row.sport_key || !row.odds_game_id || !row.backs) return NaN;
   try {
-    cache[row.sport_key] ||= (await oddsForSport(env, config, row.sport_key)).games;
+    cache[row.sport_key] ||= (await oddsForSport(env, config, row.sport_key, Date.now(), { cacheOnly: true })).games; // never spends credits
     const game = cache[row.sport_key].find((g) => g.id === row.odds_game_id);
     const fair = game && consensus(game, config);
     if (!fair) return NaN;

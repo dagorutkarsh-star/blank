@@ -241,3 +241,19 @@ test("live exit uses the documented sell order, capped at what Kalshi says we ho
   assert.equal(x.status, "PARTIAL_EXIT");
   assert.equal(x.price, 0.8);
 });
+
+test("no Odds API credits are spent when no game is near its trading window", async () => {
+  const state = { calls: [] };
+  const base = mockFetch(state);
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes("/markets?series_ticker=KXNFLGAME")) return new Response(JSON.stringify({ markets: [
+      { event_ticker: "KXNFLGAME-26DEC14KCBUF", ticker: "KXNFLGAME-26DEC14KCBUF-BUF", yes_sub_title: "Buffalo", status: "active", expected_expiration_time: "2026-12-14T21:00:00Z" }
+    ], cursor: "" }), { status: 200 });
+    return base(input, init);
+  };
+  const env = { DB: fakeD1(), SPORTS_TRADING_ENABLED: "true", ODDS_API_KEY: "test" };
+  const r = await runAutoTrading(env, NOW);
+  assert.equal(state.calls.filter((u) => u.includes("the-odds-api")).length, 0, JSON.stringify(state.calls));
+  assert.equal(r.sports[0].gamesNearWindow, 0);
+});

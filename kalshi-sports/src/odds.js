@@ -53,9 +53,10 @@ async function ensureOddsSchema(env) {
 }
 
 // Cached fetch: at most one Odds API call per sport per ODDS_REFRESH_SECONDS (each call costs credits).
-export async function oddsForSport(env, config, sportKey, now = Date.now()) {
+export async function oddsForSport(env, config, sportKey, now = Date.now(), { cacheOnly = false } = {}) {
   await ensureOddsSchema(env);
   const cached = await env.DB.prepare(`SELECT fetched_at, body FROM sports_odds_cache WHERE sport_key=?`).bind(sportKey).first();
+  if (cacheOnly) return { games: cached ? JSON.parse(cached.body) : [], fetchedAt: cached?.fetched_at || null, cached: true };
   if (cached && now - Date.parse(cached.fetched_at) < config.oddsRefreshSeconds * 1e3) {
     return { games: JSON.parse(cached.body), fetchedAt: cached.fetched_at, cached: true };
   }
