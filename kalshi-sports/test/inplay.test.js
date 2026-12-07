@@ -1,0 +1,189 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  eventSides, gameState, goalShare, goalsModel, inplayScan, marginModel, modelProbs, normCdf, normInv, recordPregame, runInplayLab, ensureInplaySchema
+} from "../src/inplay.js";
+import { runAutoTrading } from "../src/index.js";
+import { configFromEnv } from "../src/config.js";
+import { publicMarket } from "../src/kalshi.js";
+import { fakeD1 } from "./helpers.js";
+import { ensureSchema } from "../src/db.js";
+
+const close = (a, b, tol, msg) => assert.ok(Math.abs(a - b) <= tol, `${msg || ""} ${a} vs ${b}`);
+
+test("maths: normal cdf / inverse", () => {
+  close(normCdf(0), 0.5, 1e-7);
+  close(normCdf(1.96), 0.975, 1e-4);
+  close(normInv(0.8), 0.8416, 1e-3);
+});
+
+test("margin model (NFL/NBA): pregame line at kickoff, lead matters more as time runs out", () => {
+  close(marginModel(0, 0.65, 1, 13.5), 0.65, 1e-6, "no score, full game = pregame line");
+  const early = marginModel(7, 0.5, 0.75, 13.5), late = marginModel(7, 0.5, 0.1, 13.5);
+  assert.ok(early > 0.6 && early < 0.8, `early ${early}`);
+  assert.ok(late > 0.9, `late ${late}`);
+  assert.equal(marginModel(3, 0.3, 0, 13.5), 1, "game over: leader wins");
+  assert.ok(marginModel(-3, 0.9, 0.5, 12) < 0.9, "trailing favourite loses some");
+});
+
+test("goals model (NHL): fitted share reproduces the pregame line; a 2-goal lead late is near-certain", () => {
+  const s = goalShare(0.6, 6.1);
+  close(goalsModel(0, 6.1 * s, 6.1 * (1 - s), 1, 0.5 + (s - 0.5) * 0.6), 0.6, 1e-3);
+  assert.ok(goalsModel(2, 3, 3, 5 / 60, 0.5) > 0.95);
+  assert.ok(goalsModel(1, 3, 3, 0.5, 0.5) > 0.65 && goalsModel(1, 3, 3, 0.5, 0.5) < 0.85);
+});
+
+test("reads Kalshi's live feed: clock, period, phase, data-quality flags", () => {
+  const now = 1796617499e3;
+  const fb = gameState("football_game", { status: "inprogress", quarter: 3, clock: "07:30", home_points: 17, away_points: 10, last_updated_ts: now / 1e3 - 30 }, now);
+  assert.equal(fb.phase, "live");
+  assert.equal(fb.secsLeft, 900 + 450);
+  assert.equal(fb.quality, null);
+  assert.equal(gameState("football_game", { status: "inprogress", quarter: 3, clock: "07:30", home_points: 1, away_points: 0, is_under_review: true }, now).quality.startsWith("score may change"), true);
+  assert.equal(gameState("football_game", { status: "closed", quarter: 4, clock: "00:00", widget_status: "finished" }, now).phase, "final");
+  assert.equal(gameState("football_game", { status: "scheduled", quarter: 1, clock: "15:00" }, now).phase, "pre");
+  const nba = gameState("basketball_game", { status: "inprogress", period: 5, period_remaining_time: "3:10", home_points: 100, away_points: 100 }, now);
+  assert.equal(nba.ot, true);
+  const nhl = gameState("hockey_match", { status: "inprogress", period: 2, period_remaining_time: "10:00", home_points: 1, away_points: 2 }, now);
+  assert.equal(nhl.secsLeft, 1200 + 600);
+  assert.equal(gameState("cricket_match", { status: "not_started", widget_status: "pre" }, now).phase, "pre");
+});
+
+test("home / away from the ticker (away team first), draw markets are 'others'", () => {
+  assert.deepEqual(eventSides("KXNFLGAME-26DEC06HOUPIT", ["PIT", "HOU"]), { home: "PIT", away: "HOU", others: [] });
+  assert.deepEqual(eventSides("KXTESTMATCH-26DEC030300WARKNI", ["KNI", "WAR", "TIE"]), { home: "KNI", away: "WAR", others: ["TIE"] });
+  assert.equal(eventSides("KXNFLGAME-26DEC06HOUPIT", ["PIT", "DAL"]), null);
+});
+
+test("cricket: provider win probability, with the draw for Tests; paused odds are not used", () => {
+  const st = (h, a, status = "") => ({ type: "cricket_match", phase: "live", provider: { home: h, away: a, status } });
+  const p = modelProbs(st(0.5, 0.3), { home: "NZ", away: "AUS", others: ["TIE"] });
+  close(p.TIE, 0.2, 1e-9);
+  const q = modelProbs(st(0.62, 0.4), { home: "IND", away: "SA", others: [] });
+  close(q.IND + q.SA, 1, 1e-9);
+  assert.equal(modelProbs(st(0.6, 0.4, "PAUSED"), { home: "IND", away: "SA", others: [] }), null);
+});
+
+// ---- end to end: a live NFL game in paper mode ----
+const EVENT = "KXNFLGAME-26DEC07KCBUF";
+const LIVE_NOW = Date.parse("2026-12-07T20:00:00Z"); // started 19:00 (expiry 22:00 - 3h)
+const START = Date.parse("2026-12-07T19:00:00Z");
+
+function liveFetch(state) {
+  return async (input, init = {}) => {
+    const url = String(input);
+    const ok = (b) => new Response(JSON.stringify(b), { status: 200 });
+    if (url.includes("the-odds-api.com")) return ok([]);
+    const mk = (code, team, yb, ya) => ({ event_ticker: EVENT, ticker: `${EVENT}-${code}`, yes_sub_title: team, status: "active", expected_expiration_time: "2026-12-07T22:00:00Z",
+      yes_bid_dollars: yb.toFixed(4), yes_ask_dollars: ya.toFixed(4), no_bid_dollars: (1 - ya).toFixed(4), no_ask_dollars: (1 - yb).toFixed(4), yes_ask_size_fp: "500" });
+    const [bb, ba] = state.buf || [0.8, 0.82];
+    if (url.includes("/markets?series_ticker=KXNFLGAME")) return ok({ markets: [mk("BUF", "Buffalo", bb, ba), mk("KC", "Kansas City", 1 - ba, 1 - bb)], cursor: "" });
+    if (url.includes("/markets?series_ticker=")) return ok({ markets: [], cursor: "" });
+    if (url.endsWith(`${EVENT}-BUF/orderbook?depth=100`)) return ok({ orderbook_fp: { yes_dollars: [[bb.toFixed(2), "500"]], no_dollars: [[(1 - ba).toFixed(2), "500"]] } });
+    if (url.endsWith(`${EVENT}-KC/orderbook?depth=100`)) return ok({ orderbook_fp: { yes_dollars: [[(1 - ba).toFixed(2), "500"]], no_dollars: [[bb.toFixed(2), "500"]] } });
+    if (url.includes(`/markets/${EVENT}-`)) {
+      const won = state.result && (url.endsWith("-BUF") ? state.result : state.result === "yes" ? "no" : "yes"); // result = Buffalo's
+      return ok({ market: { status: state.result ? "finalized" : "active", result: won || "", close_time: "2026-12-08T04:00:00Z" } });
+    }
+    if (/\/series\/[A-Z]+$/.test(url)) return ok({ series: { fee_type: "quadratic_with_maker_fees", fee_multiplier: 1 } });
+    if (url.includes(`/milestones?related_event_ticker=${EVENT}`)) return ok({ milestones: [{ id: "m1", type: "football_game", start_date: new Date(START).toISOString(), primary_event_tickers: [EVENT] }] });
+    if (url.includes("/live_data/football_game/milestone/m1")) return ok({ live_data: { details: state.live } });
+    if (url.includes("/portfolio/")) throw new Error("paper mode must never touch the portfolio API");
+    return new Response("{}", { status: 404 });
+  };
+}
+const liveDetails = (home, away, quarter, clock) => ({ status: "inprogress", widget_status: "live", quarter, clock, home_points: home, away_points: away,
+  last_updated_ts: Math.floor(LIVE_NOW / 1e3) - 20, is_under_review: false, pending_try: false, result_pending: false });
+
+async function setup(extraEnv = {}) {
+  const env = { DB: fakeD1(), SPORTS_TRADING_ENABLED: "true", ODDS_API_KEY: "test", SPORTS_MAP: "americanfootball_nfl:KXNFLGAME", ...extraEnv };
+  await ensureInplaySchema(env);
+  // pregame sportsbook line, recorded 30 minutes before kickoff: Buffalo (home) 60%
+  await recordPregame(env, EVENT, { start: new Date(START).toISOString(), names: { BUF: "Buffalo Bills", KC: "Kansas City Chiefs" }, odds: { BUF: 0.6, KC: 0.4 } }, START - 30 * 6e4);
+  return env;
+}
+
+test("in-play: buys when the score model and the price disagree two minutes running, ~$25, same-side rules", async () => {
+  const state = { live: liveDetails(24, 17, 4, "10:00") }; // Buffalo up 7 with 10 minutes left: model ~0.91, Kalshi 0.80/0.82
+  globalThis.fetch = liveFetch(state);
+  const env = await setup();
+  const first = await runAutoTrading(env, LIVE_NOW);
+  assert.equal(first.orders.length, 0, "first sighting is never traded");
+  assert.ok(first.inplay.rejected.unconfirmed >= 1, JSON.stringify(first.inplay));
+  const g = first.inplay.games[0];
+  assert.ok(g.model.BUF > 0.88 && g.model.BUF < 0.95, `model ${g.model.BUF}`);
+  assert.equal(g.prior.source, "sportsbooks");
+
+  const second = await runAutoTrading(env, LIVE_NOW + 6e4);
+  const o = second.orders[0];
+  assert.ok(o, JSON.stringify(second.inplay));
+  assert.equal(o.inplay, true);
+  assert.equal(o.status, "FILLED");
+  assert.equal(o.ticker, `${EVENT}-BUF`);
+  assert.equal(o.outcome, "yes");
+  const row = env.DB._db.prepare(`SELECT entry_mode, backs, backs_home, max_loss_dollars FROM sports_orders`).get();
+  assert.equal(row.entry_mode, "inplay");
+  assert.equal(row.backs, "BUF");
+  assert.equal(row.backs_home, 1);
+  assert.ok(row.max_loss_dollars <= 25 + 1e-9 && row.max_loss_dollars > 20, `risk ${row.max_loss_dollars}`);
+  // 10-minute cooldown, then a KC bet would conflict: Kansas City now looks cheap but the game already backs Buffalo
+  state.buf = [0.97, 0.99];
+  state.live = liveDetails(24, 17, 4, "08:00");
+  await runAutoTrading(env, LIVE_NOW + 12 * 6e4);
+  const r = await runAutoTrading(env, LIVE_NOW + 13 * 6e4);
+  assert.ok(r.inplay.rejected.conflictsWithPosition >= 1 || r.inplay.rejected.lowProbability >= 1, JSON.stringify(r.inplay.rejected));
+  assert.equal(env.DB._db.prepare(`SELECT COUNT(*) AS n FROM sports_orders WHERE backs!='BUF'`).get().n, 0);
+});
+
+test("in-play: a score change between minutes resets the confirmation; late game and review are skipped", async () => {
+  const state = { live: liveDetails(24, 17, 4, "10:00") };
+  globalThis.fetch = liveFetch(state);
+  const env = await setup();
+  await runAutoTrading(env, LIVE_NOW);
+  state.live = liveDetails(27, 17, 4, "09:00"); // field goal: new score, no trade on the first minute of it
+  const r = await runAutoTrading(env, LIVE_NOW + 6e4);
+  assert.equal(r.orders.length, 0);
+  state.live = liveDetails(24, 17, 4, "03:00");
+  const late = await runAutoTrading(env, LIVE_NOW + 2 * 6e4);
+  assert.ok(late.inplay.rejected.lateGame >= 1);
+  state.live = { ...liveDetails(24, 17, 4, "09:00"), is_under_review: true };
+  const rev = await runAutoTrading(env, LIVE_NOW + 3 * 6e4);
+  assert.ok(rev.inplay.rejected.badFeed >= 1);
+});
+
+test("in-play: no pregame line recorded -> no trade; real money needs the lab's proof", async () => {
+  const state = { live: liveDetails(24, 17, 4, "10:00") };
+  globalThis.fetch = liveFetch(state);
+  const env = { DB: fakeD1(), SPORTS_TRADING_ENABLED: "true", ODDS_API_KEY: "test", SPORTS_MAP: "americanfootball_nfl:KXNFLGAME" };
+  const r = await runAutoTrading(env, LIVE_NOW);
+  assert.ok(r.inplay.rejected.noPrior >= 1);
+
+  const env2 = await setup();
+  await ensureSchema(env2);
+  const config = { ...configFromEnv(env2), paper: false };
+  const listings = [{ sport: config.sports[0], markets: (await (await fetch("https://x/markets?series_ticker=KXNFLGAME")).json()).markets }];
+  const cache = async (k, a, load) => load();
+  await inplayScan(env2, config, listings, null, cache, LIVE_NOW);
+  const s = await inplayScan(env2, config, listings, null, cache, LIVE_NOW + 6e4);
+  assert.equal(s.signals.length, 0);
+  assert.ok(s.rejected.notProvenForLive >= 1);
+  const proven = { types: { football_game: { beatsMarket: true, scale: 1 } } };
+  assert.equal((await inplayScan(env2, config, listings, proven, cache, LIVE_NOW + 6e4)).signals.length, 1);
+});
+
+test("in-play lab: fills results, scores model vs market, picks a scale only with enough games", async () => {
+  const state = { live: liveDetails(24, 17, 4, "10:00") };
+  globalThis.fetch = liveFetch(state);
+  const env = await setup({ SPORTS_INPLAY_LAB_MIN_GAMES: "1", SPORTS_INPLAY_LAB_MIN_OBS: "2" });
+  await runAutoTrading(env, LIVE_NOW);
+  await runAutoTrading(env, LIVE_NOW + 6e4);
+  state.result = "yes";
+  const lab = await runInplayLab(env, configFromEnv(env), publicMarket, LIVE_NOW + 5 * 36e5);
+  const fb = lab.types.football_game;
+  assert.equal(fb.games, 1);
+  assert.ok(fb.obs >= 4);
+  assert.ok(fb.modelBrier < fb.marketBrier, "Buffalo won: the model (0.91) beat the market (0.81)");
+  assert.equal(fb.beatsMarket, true, JSON.stringify(fb));
+  const res = env.DB._db.prepare(`SELECT DISTINCT code, result FROM sports_inplay_obs ORDER BY code`).all();
+  assert.equal(res.length, 2);
+});

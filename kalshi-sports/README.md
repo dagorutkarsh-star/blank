@@ -53,6 +53,30 @@ Sold bets still count toward the game: the same side only, the 4-bet limit, and 
 
 Check what the lab has learned: `GET /exits`, which lists the active rules and every candidate's trades, P/L per contract, improvement vs. baseline, losses saved and winners cut short.
 
+## In-play (live match) trading — score model
+
+Pregame bets stop 10 minutes before the start. During the game a separate in-play strategy (`src/inplay.js`) runs every minute:
+
+- **Fair value from the score.** Kalshi's own live feed (milestones → `live_data`) gives the score, period and clock.
+  - NFL/NBA: random-walk margin model (Stern): `P(win) = Φ(lead / (σ·√t) + Φ⁻¹(p_pre)·√t)`, where `t` is the share of the game left, σ = 13.5 for NFL and 12 for NBA.
+  - NHL: Poisson goals model. Team strengths are fitted to the pregame line, and a tie goes to OT/shootout, which is closer to a coin flip.
+  - Cricket: the feed's own live win probability (with the draw for Tests).
+- **Pregame anchor.** `p_pre` is the sportsbook consensus saved at the last pregame scan, or Kalshi's own pregame price when no odds were fetched (no Odds API credits are used in-play).
+- **Entry rules.** All of these must hold:
+  - the model beats the ask by ≥ 6¢ after fees, and by no more than 20¢ (bigger gaps usually mean bad data)
+  - the model gives the side ≥ 55%, the price is 10–90¢ and the spread ≤ 4¢
+  - the same disagreement showed the minute before with the **same score**, and the market moved ≤ 6¢ in that minute. This stops the bot betting on a score the feed hasn't caught up with yet.
+  - ≥ 4 minutes left; no overtime; no reviews, pending tries or stale or delayed feeds.
+- **Same money rules.** About $25 per in-play bet (`SPORTS_INPLAY_BET_DOLLARS`, never over $50). In-play bets share the $200-per-game cap, the 4-bets-per-game limit, the cooldown and the **same-side rule** with pregame bets: an in-play bet can never oppose a pregame one. Bets are keyed by Kalshi market code (`BUF`, `KC`…).
+- **Exits.** In-play bets use the same take-profit and learned stop-loss as pregame bets.
+- **Model lab.** Every live minute is stored (`sports_inplay_obs`).
+  - After games settle, the lab scores the model against Kalshi's own price (Brier score).
+  - It also tunes one scale per sport (how much the lead counts) by log-loss.
+  - **Real-money in-play bets stay off** until a sport has ≥ 20 settled games and ≥ 600 minutes, with the model scoring better than the market. Paper mode trades from day one, so it can learn.
+- `GET /inplay` (admin token) shows how the model prices the games that are live right now. The dashboard has an "In-play model" panel.
+
+Honest caveat: in-play markets are fast and efficient. A model that sees the score but not possession, injuries or momentum will often be *less* informed than the price. That is why the gates are strict, bets are smaller, and the lab must prove an edge before any real money.
+
 ## What came from kalshi-cli
 
 [austron24/kalshi-cli](https://github.com/austron24/kalshi-cli) ships Kalshi's OpenAPI spec (v3.3.0). Checking the bot against that spec, and against live data, led to these changes:

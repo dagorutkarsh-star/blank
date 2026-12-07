@@ -80,7 +80,7 @@ test("several bets per game, all on the same outcome, never more than $200 at ri
   const rows = env.DB._db.prepare(`SELECT backs, max_loss_dollars, contracts, average_fill_price_dollars, status FROM sports_orders WHERE status='FILLED'`).all();
   assert.ok(rows.length >= 4, `expected several bets, got ${rows.length}`);
   assert.equal(new Set(rows.map((r) => r.backs)).size, 1, "every bet backs the same outcome");
-  assert.equal(rows[0].backs, "Buffalo Bills");
+  assert.equal(rows[0].backs, "BUF");
   for (const r of rows) assert.ok(r.max_loss_dollars <= 50 + 1e-9, `bet over $50: ${r.max_loss_dollars}`);
   const total = rows.reduce((a, r) => a + r.max_loss_dollars, 0);
   assert.ok(total <= 200 + 1e-9, `game risk ${total}`);
@@ -92,7 +92,7 @@ test("an opposing bet on the same game is refused", async () => {
   const env = { DB: fakeD1(), SPORTS_TRADING_ENABLED: "true", ODDS_API_KEY: "test" };
   await runAutoTrading(env, NOW); // creates the schema + a BUF bet
   // pretend the existing bet backs Kansas City instead: every new Buffalo bet now conflicts
-  env.DB._db.prepare(`UPDATE sports_orders SET backs='Kansas City Chiefs'`).run();
+  env.DB._db.prepare(`UPDATE sports_orders SET backs='KC'`).run();
   const r = await runAutoTrading(env, NOW + 11 * 6e4);
   assert.equal(r.orders.length, 0);
   assert.ok(r.rejected.conflictsWithPosition >= 1);

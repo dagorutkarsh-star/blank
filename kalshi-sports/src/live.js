@@ -96,8 +96,8 @@ export async function liveMarkets(env, config, metaCache, now = Date.now()) {
       if (!ms) continue;
       liveCalls += 1;
       const d = await milestoneLive(ms.type, ms.id);
-      if (d) g.live = { status: d.status, home: num(d.home_points), away: num(d.away_points), period: d.period, periodType: d.period_type,
-        clock: d.period_remaining_time, possession: d.possession || null, title: ms.title };
+      if (d) g.live = { status: d.status, home: num(d.home_points), away: num(d.away_points), period: d.period ?? d.quarter, periodType: d.period_type || (d.quarter !== undefined ? "quarter" : null),
+        clock: d.period_remaining_time ?? d.clock, possession: d.possession || null, title: ms.title };
     } catch {}
   }
   const value = { at: new Date(now).toISOString(), games, errors };

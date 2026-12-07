@@ -2,9 +2,10 @@
 import { configFromEnv, liveOrdersAllowed } from "./config.js";
 import { ORDERS, ensureSchema, loadState, saveState, updateOrder } from "./db.js";
 import { eventPositions, executeSignal, processResting } from "./execute.js";
-import { bookQuote, eventMilestone, seriesFees, seriesMarkets } from "./kalshi.js";
+import { bookQuote, eventMilestone, publicMarket, seriesFees, seriesMarkets } from "./kalshi.js";
 import { estimatedStart, matchEvents } from "./match.js";
-import { creditBudget, oddsForSport } from "./odds.js";
+import { consensus, creditBudget, oddsForSport } from "./odds.js";
+import { ensureInplaySchema, inplayScan, marketCode, recordPregame, runInplayLab } from "./inplay.js";
 import { lossGuard, notify, settleOrders, sizeNextTrade } from "./settle.js";
 import { exitLabReport, monitorPositions, runExitLab } from "./exits.js";
 import { emptyRejections, eventsInWindow, pickTrades } from "./strategy.js";
@@ -43,6 +44,7 @@ export async function scan(env, config, now = Date.now()) {
   const signals = [], sports = [];
   const rejected = emptyRejections();
   let booksLeft = MAX_BOOKS_PER_RUN;
+  await ensureInplaySchema(env);
   // Kalshi markets for every sport first (free), then decide which sports may spend Odds API credits this run
   const listings = await Promise.all(config.sports.map((sport) => seriesMarkets(sport.series).then((m) => ({ m }), (e) => ({ e }))));
   const near = listings.map((l) => (l.m ? gamesNearWindow(l.m, config, now) : 0));
@@ -79,6 +81,17 @@ export async function scan(env, config, now = Date.now()) {
         if (ms?.start && Math.abs(Date.parse(ms.start) - Date.parse(e.game.commence_time)) > config.maxStartMismatchMinutes * 6e4) { startMismatch += 1; continue; }
         inWindow.push({ ...e, milestone: ms });
       }
+      // keep the pregame line by Kalshi market code: the in-play model's anchor, and the code -> team name map for exits
+      for (const e of inWindow) {
+        const c = consensus(e.game, sportConfig, now);
+        const names = {}, odds = {};
+        for (const { market, outcomeName } of e.markets) {
+          const code = marketCode(e.event, market.ticker);
+          names[code] = outcomeName;
+          if (c && Number.isFinite(c.probs[outcomeName])) odds[code] = c.probs[outcomeName];
+        }
+        await recordPregame(env, e.event, { start: e.game.commence_time, names, odds: Object.keys(odds).length ? odds : null }, now);
+      }
       const milestoneOf = Object.fromEntries(inWindow.map((e) => [e.event, e.milestone]));
       const tickers = inWindow.flatMap((e) => e.markets.map((x) => x.market.ticker)).slice(0, Math.max(0, booksLeft));
       booksLeft -= tickers.length;
@@ -100,7 +113,8 @@ export async function scan(env, config, now = Date.now()) {
     sports.push(report);
   }
   signals.sort((a, b) => b.edge - a.edge);
-  return { signals, rejected, sports, credits: budget.summary };
+  return { signals, rejected, sports, credits: budget.summary,
+    listings: config.sports.map((sport, i) => ({ sport, markets: listings[i].m || [] })) };
 }
 
 export async function runAutoTrading(env, now = Date.now()) {
@@ -129,7 +143,7 @@ export async function runAutoTrading(env, now = Date.now()) {
     await saveState(env, "last_evaluation", halted);
     return { status: "HALTED", ...guard, resting, exits };
   }
-  const { signals, rejected, sports } = await scan(env, config, now);
+  const { signals, rejected, sports, listings } = await scan(env, config, now);
   const orders = [];
   let attempted = 0;
   for (const signal of signals) {
@@ -146,8 +160,35 @@ export async function runAutoTrading(env, now = Date.now()) {
         `${signal.game} | ${signal.ticker} ${signal.direction.toUpperCase()} x${size.contracts} ask ${signal.ask.toFixed(2)} fair ${signal.probability.toFixed(3)} edge ${signal.edge.toFixed(3)} (${signal.books} books)`);
     }
   }
+  // in-play: live games priced by the score model (src/inplay.js), same $ / game / same-side rules, smaller bets
+  let inplay = null;
+  if (config.inplayEnabled) {
+    try {
+      const lab = await loadState(env, "inplay_lab");
+      inplay = await inplayScan(env, config, listings, lab, (k, age, load) => cached(env, k, age, load), now);
+      for (const signal of inplay.signals) {
+        if (attempted >= config.maxOrdersPerRun) break;
+        const ipConfig = { ...config, betDollars: Math.min(config.inplayBetDollars, config.maxBetDollars), minEdge: config.inplayMinEdge,
+          maxPriceCents: config.inplayMaxPriceCents, makerFirst: false, feeRate: signal.fee_rate ?? config.feeRate };
+        const size = await sizeNextTrade(env, ipConfig, signal);
+        if (size.wait) { orders.push({ captureId: signal.capture_id, status: "WAITING_FOR_LAST_RESULT", reason: size.reason }); break; }
+        const order = await executeSignal(env, { ...ipConfig, contracts: size.contracts }, signal, now);
+        if (["ALREADY_HANDLED", "CONFLICTS_WITH_POSITION", "EVENT_MAX_TRADES"].includes(order.status)) continue;
+        attempted += 1;
+        orders.push({ ...order, inplay: true, edge: Math.round(signal.edge * 1e4) / 1e4, p: Math.round(signal.probability * 1e4) / 1e4, game: signal.game, state: signal.state });
+        if (["FILLED", "PARTIAL_FILL"].includes(order.status) && size.contracts >= config.alertMinContracts) {
+          await notify(env, `${mode} IN-PLAY ${order.status}: ${signal.direction.toUpperCase()} ${signal.team}`,
+            `${signal.game} (${signal.state}) | ${signal.ticker} ${signal.direction.toUpperCase()} x${order.filled} at ${order.price} model ${signal.probability.toFixed(3)} edge ${signal.edge.toFixed(3)}`);
+        }
+      }
+    } catch (error) {
+      inplay = { error: clean(error.message) };
+    }
+  }
   const evaluation = {
-    evaluatedAt: iso(now), mode, result: signals.length ? "QUALIFIED" : "NO_QUALIFYING_MARKET", rejected, sports,
+    evaluatedAt: iso(now), mode, result: signals.length || inplay?.signals?.length ? "QUALIFIED" : "NO_QUALIFYING_MARKET", rejected, sports,
+    inplay: inplay && (inplay.error ? inplay : { liveGames: inplay.liveGames, feedCalls: inplay.feedCalls, rejected: inplay.rejected, games: inplay.games.slice(0, 25),
+      candidates: inplay.signals.slice(0, 5).map((s) => ({ game: s.game, state: s.state, ticker: s.ticker, side: s.direction, team: s.team, p: +s.probability.toFixed(4), ask: s.ask, edge: +s.edge.toFixed(4) })) }),
     candidates: signals.slice(0, 10).map((s) => ({ game: s.game, ticker: s.ticker, side: s.direction, team: s.team, p: +s.probability.toFixed(4), ask: s.ask, edge: +s.edge.toFixed(4), books: s.books })),
     orders, exits
   };
@@ -168,13 +209,13 @@ async function statusReport(env) {
     FROM ${ORDERS} WHERE paper=? AND status IN ('FILLED','PARTIAL_FILL','EXITED','SKIPPED','NO_FILL')`).bind(paper).first();
   const { results: recent = [] } = await env.DB.prepare(`SELECT capture_id,paper,game,team,ticker,outcome_side,contracts,fill_count,
       average_fill_price_dollars,signal_probability,signal_edge,status,error,exit_contracts,exit_price_dollars,exit_reason,market_result,
-      realized_pnl_dollars,hold_pnl_dollars,would_pnl_dollars,created_at
+      realized_pnl_dollars,hold_pnl_dollars,would_pnl_dollars,entry_mode,created_at
     FROM ${ORDERS} ORDER BY created_at DESC LIMIT 25`).all();
   // open positions with the latest mark: unrealized P/L at the current bid (what selling now would book, before the sale fee)
   let open = [];
   try {
     ({ results: open = [] } = await env.DB.prepare(`SELECT o.capture_id,o.game,o.team,o.ticker,o.outcome_side,o.fill_count,o.exit_contracts,
-        o.average_fill_price_dollars AS entry,o.average_fee_paid_dollars AS entry_fee,o.max_loss_dollars,o.start_time,o.status,
+        o.average_fill_price_dollars AS entry,o.average_fee_paid_dollars AS entry_fee,o.max_loss_dollars,o.start_time,o.status,o.entry_mode,
         m.bid,m.p,m.game_status,m.period,m.lead,m.ts AS marked_at
       FROM ${ORDERS} o LEFT JOIN sports_marks m ON m.capture_id=o.capture_id AND m.ts=(SELECT MAX(ts) FROM sports_marks WHERE capture_id=o.capture_id)
       WHERE o.paper=? AND o.market_result IS NULL AND o.status IN ('FILLED','PARTIAL_FILL') ORDER BY o.start_time ASC`).bind(config.paper ? 1 : 0).all());
@@ -193,6 +234,8 @@ async function statusReport(env) {
     guard: await lossGuard(env, config),
     lastEvaluation: await loadState(env, "last_evaluation"),
     exits: await exitLabReport(env, config),
+    inplay: { enabled: config.inplayEnabled, betDollars: Math.min(config.inplayBetDollars, config.maxBetDollars), minEdge: config.inplayMinEdge,
+      labMinGames: config.inplayLabMinGames, labMinObs: config.inplayLabMinObs, lab: await loadState(env, "inplay_lab") },
     recent
   };
 }
@@ -220,7 +263,7 @@ export default {
         "Content-Security-Policy": "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'",
         "Referrer-Policy": "no-referrer" } });
     }
-    if (url.pathname === "/api") return json({ service: "kalshi-sports-auto", endpoints: ["GET /status", "GET /scan", "GET /exits", "POST /run"], auth: "Authorization: Bearer <ADMIN_TOKEN>" });
+    if (url.pathname === "/api") return json({ service: "kalshi-sports-auto", endpoints: ["GET /status", "GET /scan", "GET /exits", "GET /inplay", "GET /live", "POST /run"], auth: "Authorization: Bearer <ADMIN_TOKEN>" });
     if (!(await authorized(request, env))) return json({ error: "UNAUTHORIZED" }, 401);
     try {
       if (url.pathname === "/status" && request.method === "GET") return json(await statusReport(env));
@@ -247,6 +290,14 @@ export default {
         const q = (url.searchParams.get("q") || "").toLowerCase();
         return json(Array.isArray(list) ? list.filter((s) => !q || `${s.key} ${s.title} ${s.group}`.toLowerCase().includes(q)) : list);
       }
+      if (url.pathname === "/inplay" && request.method === "GET") {
+        // read-only: how the score model prices the games on right now (no orders)
+        await ensureSchema(env);
+        const config = configFromEnv(env);
+        const listings = await Promise.all(config.sports.map(async (sport) => ({ sport, markets: await seriesMarkets(sport.series).catch(() => []) })));
+        const r = await inplayScan(env, config, listings, await loadState(env, "inplay_lab"), (k, age, load) => cached(env, k, age, load));
+        return json({ ...r, lab: await loadState(env, "inplay_lab") });
+      }
       if (url.pathname === "/exits" && request.method === "GET") { await ensureSchema(env); return json(await exitLabReport(env, configFromEnv(env))); }
     } catch (error) {
       return json({ error: clean(error.message) }, 500);
@@ -261,6 +312,7 @@ export default {
       try { settled = await settleOrders(env, now); } catch (error) { settled = [{ error: clean(error.message) }]; }
       let lab = null;
       try { lab = await runExitLab(env, configFromEnv(env)); } catch (error) { lab = { error: clean(error.message) }; }
+      try { await runInplayLab(env, configFromEnv(env), publicMarket, now); } catch (error) { lab = { ...lab, inplayError: clean(error.message) }; }
       console.log(JSON.stringify({ at: iso(now), status: summary.status, result: summary.result, orders: summary.orders, exits: summary.exits, settled, lab }));
     })());
   }

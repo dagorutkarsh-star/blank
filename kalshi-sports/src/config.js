@@ -91,6 +91,21 @@ export function configFromEnv(env) {
     stopLearnConfidence: clamp(numberOr(env.SPORTS_STOP_LEARN_CONFIDENCE, 1.5), 0, 5),
     exitMaxSlippageCents: clamp(Math.floor(numberOr(env.SPORTS_EXIT_MAX_SLIPPAGE_CENTS, 2)), 0, 20),
 
+    // --- in-play (live match) trading with the score model (src/inplay.js) ---
+    inplayEnabled: String(env.SPORTS_INPLAY_ENABLED ?? "true").toLowerCase() !== "false",
+    inplayBetDollars: clamp(numberOr(env.SPORTS_INPLAY_BET_DOLLARS, 25), 1, 1e6), // never above SPORTS_MAX_BET_DOLLARS
+    inplayMinEdge: clamp(numberOr(env.SPORTS_INPLAY_MIN_EDGE, 0.06), 0.01, 0.5),
+    inplayMaxDisagreement: clamp(numberOr(env.SPORTS_INPLAY_MAX_DISAGREEMENT, 0.2), 0.02, 1),
+    inplayMinProbability: clamp(numberOr(env.SPORTS_INPLAY_MIN_PROBABILITY, 0.55), 0.05, 0.99),
+    inplayMinPriceCents: clamp(Math.floor(numberOr(env.SPORTS_INPLAY_MIN_PRICE_CENTS, 10)), 1, 99),
+    inplayMaxPriceCents: clamp(Math.floor(numberOr(env.SPORTS_INPLAY_MAX_PRICE_CENTS, 90)), 1, 99),
+    inplayMaxSpreadCents: clamp(Math.floor(numberOr(env.SPORTS_INPLAY_MAX_SPREAD_CENTS, 4)), 1, 50),
+    inplayMaxMoveCents: clamp(Math.floor(numberOr(env.SPORTS_INPLAY_MAX_MOVE_CENTS, 6)), 1, 100),
+    inplayMinSecondsLeft: clamp(Math.floor(numberOr(env.SPORTS_INPLAY_MIN_SECONDS_LEFT, 240)), 0, 7200),
+    inplayMaxGames: clamp(Math.floor(numberOr(env.SPORTS_INPLAY_MAX_GAMES, 12)), 1, 50), // live-feed calls per minute
+    inplayLabMinGames: clamp(Math.floor(numberOr(env.SPORTS_INPLAY_LAB_MIN_GAMES, 20)), 1, 10000),
+    inplayLabMinObs: clamp(Math.floor(numberOr(env.SPORTS_INPLAY_LAB_MIN_OBS, 600)), 2, 1e7),
+
     // --- execution ---
     makerFirst: String(env.SPORTS_MAKER_FIRST ?? "true").toLowerCase() !== "false",
     makerWaitSeconds: clamp(Math.floor(numberOr(env.SPORTS_MAKER_WAIT_SECONDS, 240)), 30, 1800),

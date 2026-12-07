@@ -10,6 +10,7 @@
 // beaten "no stop" over enough settled trades that the improvement is unlikely to be luck.
 import { ORDERS, loadState, saveState, updateOrder } from "./db.js";
 import { bookQuote, heldPosition, milestoneLive, sellHolding } from "./kalshi.js";
+import { ensureInplaySchema, loadPregame } from "./inplay.js";
 import { consensus, oddsForSport } from "./odds.js";
 import { clean, feePerContract, iso } from "./util.js";
 
@@ -156,6 +157,7 @@ export async function ensureExitSchema(env) {
   }
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS sports_exit_trades (capture_id TEXT PRIMARY KEY, created_at TEXT, ticker TEXT, entry REAL,
     contracts REAL, result TEXT, marks INTEGER, hold_pc REAL, baseline_pc REAL, outcomes TEXT)`).run();
+  await ensureInplaySchema(env);
 }
 
 export async function activePolicy(env, config) {
@@ -242,7 +244,11 @@ async function fairForPosition(env, config, row, cache) {
     const game = cache[row.sport_key].find((g) => g.id === row.odds_game_id);
     const fair = game && consensus(game, config);
     if (!fair) return NaN;
-    return row.backs.split("|").reduce((a, name) => a + (fair.probs[name] ?? NaN), 0);
+    // backs holds Kalshi market codes; the pregame record maps them to sportsbook names (older rows hold the names)
+    const key = `pre:${row.event_ticker}`;
+    if (!(key in cache)) cache[key] = await loadPregame(env, row.event_ticker);
+    const names = cache[key]?.names || {};
+    return row.backs.split("|").reduce((a, code) => a + (fair.probs[names[code] ?? code] ?? NaN), 0);
   } catch {
     return NaN;
   }
@@ -283,7 +289,7 @@ export async function monitorPositions(env, config, now = Date.now()) {
       const bidSize = outcome === "yes" ? quote.yesBidSize : quote.noBidSize;
       const live = await liveState(row, liveCache);
       // Kalshi's game status wins over the clock (late starts, delays); fall back to the scheduled start
-      const started = live?.status ? live.status !== "scheduled" : row.start_time ? now >= Date.parse(row.start_time) : true;
+      const started = live?.status ? !["scheduled", "not_started", "pre", "created", "upcoming"].includes(live.status.toLowerCase()) : row.start_time ? now >= Date.parse(row.start_time) : true;
       const p = started ? NaN : await fairForPosition(env, config, row, cache);
       await env.DB.prepare(`INSERT OR IGNORE INTO sports_marks (capture_id,ts,bid,bid_size,p,game_status,period,lead) VALUES (?,?,?,?,?,?,?,?)`)
         .bind(row.capture_id, ts, bid || null, bidSize || null, Number.isFinite(p) ? Math.round(p * 1e4) / 1e4 : null,

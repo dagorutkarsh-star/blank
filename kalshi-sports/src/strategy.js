@@ -3,16 +3,18 @@
 // BTC's volatility-spike filter becomes a sportsbook-dispersion filter, and its :10-:49 window becomes a pregame window.
 import { feePerContract } from "./util.js";
 import { consensus } from "./odds.js";
+import { eventSides, marketCode } from "./inplay.js";
 
 export function emptyRejections() {
   return { outsideWindow: 0, fewBooks: 0, booksDisagree: 0, lowProbability: 0, noBook: 0, overPriceCap: 0, lowEdge: 0, bigDisagreement: 0,
     eventMaxTrades: 0, eventCooldown: 0, eventLossCap: 0, conflictsWithPosition: 0 };
 }
 
-// The outcomes a bet wins on, as a stable key. In a two-team game YES on A and NO on B back the same thing
-// ("A wins"), so they are compatible; YES on A and YES on B are not.
-export function backsKey(direction, outcomeName, outcomeNames) {
-  const wins = direction === "yes" ? [outcomeName] : outcomeNames.filter((n) => n !== outcomeName);
+// The outcomes a bet wins on, as a stable key of Kalshi market codes (KXNFLGAME-26DEC07KCBUF-BUF -> "BUF").
+// In a two-team game YES on A and NO on B back the same thing ("A wins"), so they are compatible; YES on A and
+// YES on B are not. Pregame and in-play bets use the same codes, so the rule holds across both.
+export function backsKey(direction, code, codes) {
+  const wins = direction === "yes" ? [code] : codes.filter((n) => n !== code);
   return [...wins].sort().join("|");
 }
 
@@ -38,7 +40,8 @@ export function pickTradeForEvent(matchedEvent, quotes, config, now = Date.now()
     return { best: null, rejected, fair };
   }
   const maxAsk = config.maxPriceCents / 100;
-  const outcomeNames = Object.keys(fair.probs);
+  const codes = markets.map(({ market }) => marketCode(event, market.ticker));
+  const sides = eventSides(event, codes);
   let best = null;
   for (const { market, outcomeName } of markets) {
     const pTeam = fair.probs[outcomeName];
@@ -58,7 +61,7 @@ export function pickTradeForEvent(matchedEvent, quotes, config, now = Date.now()
       const edge = gap - feePerContract(ask, 100, config.feeRate);
       if (edge < config.minEdge) { rejected.lowEdge += 1; continue; }
       if (gap > config.maxDisagreement + 1e-9) { rejected.bigDisagreement += 1; continue; }
-      const backs = backsKey(direction, outcomeName, outcomeNames);
+      const backs = backsKey(direction, marketCode(event, market.ticker), codes);
       if (existing?.backs?.length && existing.backs.some((b) => b !== backs)) { rejected.conflictsWithPosition += 1; continue; }
       if (room < ask + feePerContract(ask, 1, config.feeRate)) { rejected.eventLossCap += 1; continue; }
       if (!best || edge > best.edge) {
@@ -68,7 +71,7 @@ export function pickTradeForEvent(matchedEvent, quotes, config, now = Date.now()
           lane_id: market.ticker.split("-")[0],
           event_ticker: event,
           odds_game_id: game.id,
-          backs_home: backs === game.home_team ? 1 : backs === game.away_team ? 0 : null,
+          backs_home: sides && backs === sides.home ? 1 : sides && backs === sides.away ? 0 : null,
           ticker: market.ticker,
           direction,
           team: outcomeName,

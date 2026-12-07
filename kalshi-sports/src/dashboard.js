@@ -67,6 +67,7 @@ export function dashboardHtml() {
       <section><h2>Last run</h2><div id="run"></div></section>
       <section><h2>Exits</h2><div id="exitsActive"></div></section>
     </div>
+    <section><h2>In-play model (live matches)</h2><div id="inplay"></div></section>
     <section><h2>Recent trades</h2><div class="scroll" id="recent"></div></section>
     <section><h2>Stop-loss lab (learning)</h2><div class="scroll" id="lab"></div></section>
   </main>
@@ -124,7 +125,7 @@ function render(d) {
   $("tiles").innerHTML = tiles.map((t) => '<div class="tile"><div class="k">' + t[0] + '</div><div class="v">' + t[1] + '</div><div class="s">' + esc(t[2]) + "</div></div>").join("");
 
   $("open").innerHTML = table([
-    ["Game", (r) => esc(r.game), "wrap"], ["Bet", (r) => esc(r.outcome_side.toUpperCase() + " " + r.team)], ["Contracts", (r) => r.held],
+    ["Game", (r) => esc(r.game), "wrap"], ["Bet", (r) => esc(r.outcome_side.toUpperCase() + " " + r.team) + (r.entry_mode === "inplay" ? ' <span class="badge">in-play</span>' : "")], ["Contracts", (r) => r.held],
     ["Entry", (r) => cents(r.entry)], ["Bid now", (r) => cents(r.bid)], ["Fair", (r) => r.p === null || r.p === undefined ? "–" : cents(r.p)],
     ["Unrealized", (r) => signed(r.unrealized)], ["Max loss", (r) => money(r.max_loss_dollars)],
     ["Game", (r) => r.game_status && r.game_status !== "scheduled" ? esc(r.game_status + (r.period ? " · " + r.period : "") + (r.lead !== null && r.lead !== undefined ? " · lead " + (r.lead > 0 ? "+" : "") + r.lead : "")) : "starts " + when(r.start_time)]
@@ -147,8 +148,30 @@ function render(d) {
     ((act.stop || []).length ? "<div class='chips'>" + act.stop.map((r) => "<span>" + esc(r.label) + "</span>").join("") + "</div>"
       : '<p class="muted">Off: no stop rule has beaten holding yet. The lab has scored ' + (ex.trades || 0) + " settled trade" + (ex.trades === 1 ? "" : "s") + " and needs at least " + esc(ex.needTradesToLearn ?? 40) + ".</p>");
 
+  const ip = d.inplay || {}, ipe = ev.inplay || {}, ipLab = ip.lab?.types || {};
+  const SPORT_NAMES = { football_game: "NFL", basketball_game: "NBA", hockey_match: "NHL", cricket_match: "Cricket" };
+  const ipRej = Object.entries(ipe.rejected || {}).filter(([, v]) => v > 0).map(([k, v]) => "<span>" + esc(k.replace(/([A-Z])/g, " $1").toLowerCase()) + ": " + v + "</span>").join("");
+  const ipGames = (ipe.games || []).map((g) => {
+    const codes = Object.keys(g.model || g.market || {});
+    const vs = codes.map((c) => esc(c) + " " + (g.model ? pct(g.model[c]) : "–") + " vs " + cents(g.market?.[c])).join(" · ");
+    return { ...g, vs, score: (g.away ?? "") + "–" + (g.home ?? "") + " " + [g.period ? "P" + g.period : "", g.clock || ""].filter(Boolean).join(" ") };
+  });
+  $("inplay").innerHTML = (ip.enabled === false ? '<p class="muted">Off (SPORTS_INPLAY_ENABLED=false).</p>' :
+    '<p class="muted">Live games are priced from the score and clock on Kalshi’s feed, anchored to the pregame line (NFL/NBA: margin model, NHL: goals model, cricket: the feed’s own win probability). ' +
+    "A bet needs a " + esc(Math.round((ip.minEdge || 0.06) * 100)) + "¢+ edge after fees two minutes running with the same score. ~$" + esc(ip.betDollars ?? 25) + " per bet; same $" + esc(s.maxLossPerEventDollars) + "-per-game cap and same-side rule as pregame bets.</p>") +
+    '<p><b>' + esc(ipe.error ? "error: " + ipe.error : (ipe.liveGames ?? 0) + " live game" + (ipe.liveGames === 1 ? "" : "s") + " last run") + "</b></p>" +
+    table([["Sport", (g) => esc(g.sport)], ["Game", (g) => esc(g.title), "wrap"], ["Score / clock", (g) => esc(g.score)],
+      ["Model vs Kalshi", (g) => g.vs || "–", "wrap"], ["Anchor", (g) => g.prior ? esc(g.prior.source + (g.prior.p ? " " + pct(g.prior.p) + " home" : "")) : "–"],
+      ["Note", (g) => '<span class="muted">' + esc(g.skip || g.error || "") + "</span>", "wrap"]], ipGames, "No live games right now.") +
+    (ipRej ? '<p class="muted" style="margin:10px 0 4px">Why live games were passed over</p><div class="chips">' + ipRej + "</div>" : "") +
+    '<p class="muted" style="margin:14px 0 4px">Model lab: model vs Kalshi’s own price on settled games (lower Brier = better). Real-money in-play bets need ' + esc(ip.labMinGames ?? 20) + "+ games, " + esc(ip.labMinObs ?? 600) + "+ minutes and a better score than the market.</p>" +
+    table([["Sport", (r) => esc(SPORT_NAMES[r.type] || r.type)], ["Games", (r) => r.games], ["Minutes", (r) => r.obs], ["Scale", (r) => r.scale],
+      ["Model Brier", (r) => r.modelBrier ?? "–"], ["Market Brier", (r) => r.marketBrier ?? "–"],
+      ["Real money", (r) => r.beatsMarket ? '<span class="pos">proven</span>' : '<span class="muted">not yet</span>']],
+      Object.entries(ipLab).map(([type, v]) => ({ type, ...v })).filter((r) => r.obs > 0), "Nothing scored yet: the lab fills in as live games settle.");
+
   $("recent").innerHTML = table([
-    ["Placed", (r) => when(r.created_at)], ["Game", (r) => esc(r.game), "wrap"], ["Bet", (r) => esc(r.outcome_side.toUpperCase() + " " + (r.team || ""))],
+    ["Placed", (r) => when(r.created_at)], ["Game", (r) => esc(r.game), "wrap"], ["Bet", (r) => esc(r.outcome_side.toUpperCase() + " " + (r.team || "")) + (r.entry_mode === "inplay" ? ' <span class="badge">in-play</span>' : "")],
     ["Filled", (r) => r.fill_count ? r.fill_count + " @ " + cents(r.average_fill_price_dollars) : "–"], ["Edge", (r) => (r.signal_edge * 100).toFixed(1) + "¢"],
     ["Status", (r) => esc(r.status) + (r.exit_reason ? ' <span class="muted">(' + esc(r.exit_reason) + " @ " + cents(r.exit_price_dollars) + ")</span>" : "")],
     ["Result", (r) => esc(r.market_result || "–")], ["P/L", (r) => r.realized_pnl_dollars !== null ? signed(r.realized_pnl_dollars) : r.would_pnl_dollars !== null ? '<span class="muted">would ' + money(r.would_pnl_dollars) + "</span>" : "–"],
