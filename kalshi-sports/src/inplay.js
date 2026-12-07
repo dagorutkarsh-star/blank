@@ -345,7 +345,10 @@ export async function inplayScan(env, config, listings, lab, metaCache, now = Da
         if (edge < config.inplayMinEdge) { rejected.lowEdge += 1; continue; }
         if (gap > config.inplayMaxDisagreement + 1e-9) { rejected.tooBig += 1; continue; }
         // confirmation: the same score a minute ago, the model already disagreeing the same way, and a market that is not mid-swing
-        const lead = code === sides.home ? state.home - state.away : code === sides.away ? state.away - state.home : null;
+        // cricket: runs change almost every ball, so "same score" would block every trade; the feed's own
+        // probability already moves with the score, and the previous-minute gap + market-steadiness checks still apply
+        const lead = spec.kind === "provider" ? null
+          : code === sides.home ? state.home - state.away : code === sides.away ? state.away - state.home : null;
         if (!p0 || !(p0.mid > 0) || !Number.isFinite(p0.model_p) || (lead !== null && p0.lead !== lead)) { rejected.unconfirmed += 1; continue; }
         const prevGap = direction === "yes" ? p0.model_p - p0.mid : p0.mid - p0.model_p;
         if (prevGap < config.inplayMinEdge / 2) { rejected.unconfirmed += 1; continue; }

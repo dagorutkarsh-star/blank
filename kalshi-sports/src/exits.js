@@ -237,12 +237,12 @@ function sellable(quote, outcome, floor) {
   return { qty, vwap: qty ? value / qty : 0 };
 }
 
-async function fairForPosition(env, config, row, cache) {
+async function fairForPosition(env, config, row, cache, now = Date.now()) {
   if (!row.sport_key || !row.odds_game_id || !row.backs) return NaN;
   try {
-    cache[row.sport_key] ||= (await oddsForSport(env, config, row.sport_key, Date.now(), { cacheOnly: true })).games; // never spends credits
+    cache[row.sport_key] ||= (await oddsForSport(env, config, row.sport_key, now, { cacheOnly: true })).games; // never spends credits
     const game = cache[row.sport_key].find((g) => g.id === row.odds_game_id);
-    const fair = game && consensus(game, config);
+    const fair = game && consensus(game, config, now);
     if (!fair) return NaN;
     // backs holds Kalshi market codes; the pregame record maps them to sportsbook names (older rows hold the names)
     const key = `pre:${row.event_ticker}`;
@@ -290,7 +290,7 @@ export async function monitorPositions(env, config, now = Date.now()) {
       const live = await liveState(row, liveCache);
       // Kalshi's game status wins over the clock (late starts, delays); fall back to the scheduled start
       const started = live?.status ? !["scheduled", "not_started", "pre", "created", "upcoming"].includes(live.status.toLowerCase()) : row.start_time ? now >= Date.parse(row.start_time) : true;
-      const p = started ? NaN : await fairForPosition(env, config, row, cache);
+      const p = started ? NaN : await fairForPosition(env, config, row, cache, now);
       await env.DB.prepare(`INSERT OR IGNORE INTO sports_marks (capture_id,ts,bid,bid_size,p,game_status,period,lead) VALUES (?,?,?,?,?,?,?,?)`)
         .bind(row.capture_id, ts, bid || null, bidSize || null, Number.isFinite(p) ? Math.round(p * 1e4) / 1e4 : null,
           live?.status || null, live?.period || null, live?.lead ?? null).run();

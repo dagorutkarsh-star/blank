@@ -187,3 +187,31 @@ test("in-play lab: fills results, scores model vs market, picks a scale only wit
   const res = env.DB._db.prepare(`SELECT DISTINCT code, result FROM sports_inplay_obs ORDER BY code`).all();
   assert.equal(res.length, 2);
 });
+
+test("cricket in-play: runs ticking up between minutes do not block the confirmation", async () => {
+  const CEV = "KXODIMATCH-26DEC070630BANSA";
+  const NOWC = Date.parse("2026-12-07T16:00:00Z");
+  const state = { runs: 140 };
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    const ok = (b) => new Response(JSON.stringify(b), { status: 200 });
+    const mk = (code, team, yb, ya) => ({ event_ticker: CEV, ticker: `${CEV}-${code}`, yes_sub_title: team, status: "active",
+      yes_bid_dollars: yb.toFixed(4), yes_ask_dollars: ya.toFixed(4), no_bid_dollars: (1 - ya).toFixed(4), no_ask_dollars: (1 - yb).toFixed(4) });
+    if (url.includes("/markets?series_ticker=KXODIMATCH")) return ok({ markets: [mk("BAN", "Bangladesh", 0.45, 0.46), mk("SA", "South Africa", 0.54, 0.55)], cursor: "" });
+    if (url.includes(`/milestones?related_event_ticker=${CEV}`)) return ok({ milestones: [{ id: "c1", type: "cricket_match", primary_event_tickers: [CEV] }] });
+    if (url.includes("/live_data/cricket_match/milestone/c1")) return ok({ live_data: { details: { status: "live", widget_status: "live", home_total_runs: state.runs, away_total_runs: 250,
+      home_win_probability: 0.36, away_win_probability: 0.64, odds_status: "OPEN", cricket_result: { scoreboard: { home: "South Africa", away: "Bangladesh" } } } } });
+    if (/\/series\/[A-Z]+$/.test(url)) return ok({ series: { fee_type: "quadratic", fee_multiplier: 1 } });
+    return new Response("{}", { status: 404 });
+  };
+  const env = { DB: fakeD1(), SPORTS_TRADING_ENABLED: "true", SPORTS_MAP: "cricket_odi:KXODIMATCH" };
+  await ensureSchema(env);
+  const config = configFromEnv(env);
+  const listings = [{ sport: config.sports[0], markets: (await (await fetch("https://x/markets?series_ticker=KXODIMATCH")).json()).markets }];
+  const cache = async (k, a, load) => load();
+  await inplayScan(env, config, listings, null, cache, NOWC);
+  state.runs = 143; // a few balls later
+  const s = await inplayScan(env, config, listings, null, cache, NOWC + 6e4);
+  assert.equal(s.signals.length, 1, JSON.stringify(s.rejected));
+  assert.equal(s.signals[0].backs, "BAN"); // feed says Bangladesh 64%, Kalshi asks 46c
+});
