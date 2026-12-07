@@ -19,7 +19,7 @@ SPORTS_TRADING_ENABLED = "true"
 # SPORTS_LIVE_ACK = "I_UNDERSTAND_LIVE_KALSHI_ORDERS"   # required (plus PAPER_MODE=false) for real orders
 
 # ---- which sports: <the-odds-api sport key>:<Kalshi series ticker>, comma separated ----
-SPORTS_MAP = "americanfootball_nfl:KXNFLGAME,basketball_nba:KXNBAGAME,icehockey_nhl:KXNHLGAME"
+SPORTS_MAP = "americanfootball_nfl:KXNFLGAME"   # free Odds API plan: NFL only (about 300 credits a month)
 
 # ---- strategy gates (same meaning as the BTC live bot) ----
 SPORTS_MIN_PROBABILITY = "0.60"
