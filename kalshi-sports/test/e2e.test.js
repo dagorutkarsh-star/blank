@@ -28,7 +28,14 @@ function mockFetch(state) {
     if (url.endsWith("KXNFLGAME-26DEC07KCBUF-BUF/orderbook?depth=100")) return ok({ orderbook_fp: { yes_dollars: [["0.64", "400"]], no_dollars: [["0.34", "400"]] } });
     if (url.endsWith("KXNFLGAME-26DEC07KCBUF-KC/orderbook?depth=100")) return ok({ orderbook_fp: { yes_dollars: [["0.32", "400"]], no_dollars: [["0.66", "400"]] } });
     if (url.includes("/markets/KXNFLGAME-26DEC07KCBUF-")) return ok({ market: { status: state.result ? "finalized" : "active", result: state.result || "", close_time: "2026-12-08T04:00:00Z" } });
-    if (url.includes("/portfolio/")) throw new Error("paper mode must never touch the portfolio API");
+    if (/\/series\/[A-Z]+$/.test(url)) return ok({ series: { ticker: url.split("/").pop(), fee_type: state.feeType || "quadratic_with_maker_fees", fee_multiplier: 1 } });
+    if (url.includes("/milestones?related_event_ticker=KXNFLGAME-26DEC07KCBUF")) return ok({ milestones: [{ id: "m1", type: "football_game",
+      start_date: state.milestoneStart || START, primary_event_tickers: ["KXNFLGAME-26DEC07KCBUF"], title: "KC at BUF" }] });
+    if (url.includes("/live_data/football_game/milestone/m1")) return ok({ live_data: { details: state.live || { status: "scheduled", home_points: 0, away_points: 0, period: 0 } } });
+    if (url.includes("/portfolio/")) {
+      if (!state.portfolio) throw new Error("paper mode must never touch the portfolio API");
+      return state.portfolio(url, init);
+    }
     return new Response("{}", { status: 404 });
   };
 }
@@ -173,4 +180,64 @@ test("stop loss is learned: off until a stop beats holding over enough trades, t
   const x = r2.exits.find((e) => e.captureId === bought.captureId);
   assert.equal(x?.status, "EXITED", JSON.stringify(r2.exits));
   assert.equal(x.kind, "stop");
+});
+
+test("a game whose Kalshi start time disagrees with the sportsbook is skipped (likely a wrong match)", async () => {
+  globalThis.fetch = mockFetch({ calls: [], milestoneStart: "2026-12-08T01:00:00Z" });
+  const env = { DB: fakeD1(), SPORTS_TRADING_ENABLED: "true", ODDS_API_KEY: "test" };
+  const r = await runAutoTrading(env, NOW);
+  assert.equal(r.orders.length, 0);
+  assert.equal(r.sports[0].startMismatch, 1);
+});
+
+test("series with an unknown fee structure are not traded", async () => {
+  globalThis.fetch = mockFetch({ calls: [], feeType: "flat" });
+  const env = { DB: fakeD1(), SPORTS_TRADING_ENABLED: "true", ODDS_API_KEY: "test" };
+  const r = await runAutoTrading(env, NOW);
+  assert.match(r.sports[0].error, /UNSUPPORTED_FEE_TYPE/);
+});
+
+test("marks carry Kalshi live game status and our team's lead", async () => {
+  const state = { calls: [] };
+  globalThis.fetch = mockFetch(state);
+  const env = { DB: fakeD1(), SPORTS_TRADING_ENABLED: "true", ODDS_API_KEY: "test" };
+  const bought = (await runAutoTrading(env, NOW)).orders[0];
+  state.live = { status: "inprogress", home_points: 14, away_points: 10, period: 2, period_type: "Q", period_remaining_time: "05:12" };
+  await runAutoTrading(env, NOW + 6e4);
+  const m = env.DB._db.prepare(`SELECT game_status, period, lead, p FROM sports_marks WHERE capture_id=?`).get(bought.captureId);
+  assert.equal(m.game_status, "inprogress");
+  assert.equal(m.lead, 4, "we back Buffalo, the home team, up 14-10");
+  assert.equal(m.p, null, "no fair-value rules once Kalshi says the game is live");
+});
+
+test("live exit uses the documented sell order, capped at what Kalshi says we hold", async () => {
+  const sent = [];
+  const state = { calls: [] };
+  globalThis.fetch = mockFetch(state);
+  const env = { DB: fakeD1(), SPORTS_TRADING_ENABLED: "true", ODDS_API_KEY: "test" };
+  const bought = (await runAutoTrading(env, NOW)).orders[0]; // paper fill, then flip the row to live
+  env.DB._db.prepare(`UPDATE sports_orders SET paper=0`).run();
+  Object.assign(env, { SPORTS_PAPER_MODE: "false", SPORTS_LIVE_ACK: "I_UNDERSTAND_LIVE_KALSHI_ORDERS", KALSHI_LIVE_KEY_ID: "k" });
+  const { generateKeyPairSync } = await import("node:crypto");
+  env.KALSHI_LIVE_PRIVATE_KEY = generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" });
+  state.books = { [BUF]: { yes_dollars: [["0.80", "500"]], no_dollars: [["0.18", "500"]] } };
+  state.portfolio = async (url, init) => {
+    const ok = (b) => new Response(JSON.stringify(b), { status: 200 });
+    if (url.includes("/portfolio/orders/") || url.includes("/portfolio/events/orders")) return ok({});
+    if (url.includes("/portfolio/positions")) return ok({ market_positions: [{ ticker: BUF, position: 30 }] });
+    if (url.endsWith("/portfolio/orders") && init.method === "POST") { sent.push(JSON.parse(init.body)); return ok({ order: { order_id: "o1", fill_count: 30, taker_fees_dollars: "0.48" } }); }
+    if (url.includes("/portfolio/fills?order_id=o1")) return ok({ fills: [{ count: 30, yes_price_fixed: "0.8000", side: "yes", action: "sell" }] });
+    if (url.includes("/portfolio/balance")) return ok({ balance_dollars: "0" });
+    return new Response("{}", { status: 404 });
+  };
+  const r = await runAutoTrading(env, NOW + 2 * 6e4);
+  const x = r.exits.find((e) => e.captureId === bought.captureId);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].action, "sell");
+  assert.equal(sent[0].side, "yes");
+  assert.equal(sent[0].reduce_only, true);
+  assert.equal(sent[0].count, 30, "only the 30 Kalshi says we hold, not the 72 recorded");
+  assert.equal(sent[0].yes_price_dollars, "0.7800", "IOC floor = best bid - 2c");
+  assert.equal(x.status, "PARTIAL_EXIT");
+  assert.equal(x.price, 0.8);
 });

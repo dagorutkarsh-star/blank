@@ -53,6 +53,17 @@ Sold bets still count toward the game: the same side only, the 4-bet limit, and 
 
 Check what the lab has learned: `GET /exits`, which lists the active rules and every candidate's trades, P/L per contract, improvement vs. baseline, losses saved and winners cut short.
 
+## What came from kalshi-cli
+
+[austron24/kalshi-cli](https://github.com/austron24/kalshi-cli) ships Kalshi's OpenAPI spec (v3.3.0). Checking the bot against that spec, and against live data, led to these changes:
+
+- **Selling uses the documented order.** Live sells are `POST /portfolio/orders` with `action: "sell"` on the side held, `reduce_only` (it can never open the opposite position), IOC, and a floor 2¢ under the best bid. Before each sale the bot asks Kalshi how many contracts are actually held (`/portfolio/positions`) and never sells more. The sale price is taken from the real fills (`/portfolio/fills?order_id=`).
+- **Fees come from the series.** `GET /series/{ticker}` gives `fee_type` and `fee_multiplier`. Sports series are `quadratic_with_maker_fees`, which means **resting (maker) orders pay a fee too**, unlike the BTC bot's assumption. The taker formula is multiplied by `fee_multiplier`. Series with any other fee structure are skipped.
+- **Kalshi milestones** (`/milestones`, `/live_data`, no Odds API credits used):
+  - Each match is cross-checked against Kalshi's official start time. If it is more than 45 min away from the sportsbook start time, the game is skipped as a likely wrong match.
+  - "Has the game started" comes from Kalshi's live status instead of the clock, which handles delays and late starts.
+  - Every mark records the game status, the period and the backed team's lead. That data is there for score-aware stop rules later.
+
 ## Setup
 
 ```bash
@@ -73,7 +84,7 @@ curl -H "Authorization: Bearer $ADMIN_TOKEN" https://kalshi-sports-auto.<you>.wo
 
 **Odds API budget:** each refresh costs `regions × 1` credits per sport. The defaults (2 regions, 3 sports, every 15 min) use about 17k credits/month, so you need a paid plan. On the free 500 credits/month, set `ODDS_REGIONS=eu` (Pinnacle is in `eu`), use 1 sport and `ODDS_REFRESH_SECONDS=7200` (about 360 credits/month).
 
-Sports are configured in `SPORTS_MAP` as `<odds-api sport key>:<Kalshi series>` pairs. These pairs have been checked against live Kalshi markets: `americanfootball_nfl:KXNFLGAME`, `basketball_nba:KXNBAGAME`, `icehockey_nhl:KXNHLGAME`, `americanfootball_ncaaf:KXNCAAFGAME`. `KXMLBGAME` is out of season (no open markets right now).
+Sports are configured in `SPORTS_MAP` as `<odds-api sport key>:<Kalshi series>` pairs. These pairs have been checked against live Kalshi markets: `americanfootball_nfl:KXNFLGAME`, `basketball_nba:KXNBAGAME`, `icehockey_nhl:KXNHLGAME`, `americanfootball_ncaaf:KXNCAAFGAME`, `basketball_ncaab:KXNCAAMBGAME`. `KXMLBGAME` is out of season (no open markets right now).
 
 ## Going live
 

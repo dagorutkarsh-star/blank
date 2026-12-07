@@ -2,7 +2,7 @@
 import { configFromEnv, liveOrdersAllowed } from "./config.js";
 import { ORDERS, ensureSchema, loadState, saveState, updateOrder } from "./db.js";
 import { eventPositions, executeSignal, processResting } from "./execute.js";
-import { bookQuote, seriesMarkets } from "./kalshi.js";
+import { bookQuote, eventMilestone, seriesFees, seriesMarkets } from "./kalshi.js";
 import { matchEvents } from "./match.js";
 import { oddsForSport } from "./odds.js";
 import { lossGuard, notify, settleOrders, sizeNextTrade } from "./settle.js";
@@ -12,6 +12,18 @@ import { clean, iso } from "./util.js";
 
 const MAX_BOOKS_PER_RUN = 40; // order-book fetches per minute, across sports
 
+// Kalshi metadata that rarely changes (series fees, game milestones), cached in D1 for 6 hours.
+async function cached(env, key, maxAgeMs, load) {
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS sports_meta_cache (key TEXT PRIMARY KEY, value TEXT, fetched_at INTEGER NOT NULL)`).run();
+  const row = await env.DB.prepare(`SELECT value, fetched_at FROM sports_meta_cache WHERE key=?`).bind(key).first();
+  if (row && Date.now() - Number(row.fetched_at) < maxAgeMs) return JSON.parse(row.value);
+  const value = await load();
+  await env.DB.prepare(`INSERT INTO sports_meta_cache (key,value,fetched_at) VALUES (?,?,?)
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value, fetched_at=excluded.fetched_at`).bind(key, JSON.stringify(value ?? null), Date.now()).run();
+  return value;
+}
+const SIX_HOURS = 6 * 36e5;
+
 // Scan every configured sport: odds -> Kalshi markets -> match -> order books -> qualifying trades.
 export async function scan(env, config, now = Date.now()) {
   const signals = [], sports = [];
@@ -20,19 +32,34 @@ export async function scan(env, config, now = Date.now()) {
   for (const sport of config.sports) {
     const report = { sport: sport.oddsKey, series: sport.series };
     try {
-      const [{ games, fetchedAt, cached }, markets] = await Promise.all([oddsForSport(env, config, sport.oddsKey, now), seriesMarkets(sport.series)]);
+      const [{ games, fetchedAt, cached: oddsCached }, markets, fees] = await Promise.all([
+        oddsForSport(env, config, sport.oddsKey, now), seriesMarkets(sport.series), cached(env, `fees:${sport.series}`, SIX_HOURS, () => seriesFees(sport.series))
+      ]);
+      // fees from the series itself (sports: quadratic_with_maker_fees x multiplier); unknown structures are not traded
+      if (!["quadratic", "quadratic_with_maker_fees"].includes(fees.feeType)) throw new Error(`UNSUPPORTED_FEE_TYPE:${fees.feeType}`);
+      const sportConfig = { ...config, feeRate: config.feeRate * fees.multiplier };
       const { matched, unmatched } = matchEvents(markets.filter((m) => ["active", "open"].includes(m.status)), games);
-      const inWindow = eventsInWindow(matched, config, now);
+      // cross-check every in-window match against Kalshi's own start time for that game: a mismatch means a wrong match
+      const inWindow = [];
+      let startMismatch = 0;
+      for (const e of eventsInWindow(matched, config, now)) {
+        let ms = null;
+        try { ms = await cached(env, `ms:${e.event}`, SIX_HOURS, () => eventMilestone(e.event)); } catch {}
+        if (ms?.start && Math.abs(Date.parse(ms.start) - Date.parse(e.game.commence_time)) > config.maxStartMismatchMinutes * 6e4) { startMismatch += 1; continue; }
+        inWindow.push({ ...e, milestone: ms });
+      }
+      const milestoneOf = Object.fromEntries(inWindow.map((e) => [e.event, e.milestone]));
       const tickers = inWindow.flatMap((e) => e.markets.map((x) => x.market.ticker)).slice(0, Math.max(0, booksLeft));
       booksLeft -= tickers.length;
       const books = await Promise.all(tickers.map((t) => bookQuote(t).catch(() => null)));
       const quotes = Object.fromEntries(tickers.map((t, i) => [t, books[i]]).filter(([, q]) => q));
       const held = await eventPositions(env, config.paper, inWindow.map((e) => e.event));
-      const picked = pickTrades(inWindow, quotes, config, now, held);
+      const picked = pickTrades(inWindow, quotes, sportConfig, now, held);
       for (const [k, v] of Object.entries(picked.rejected)) rejected[k] += v;
-      signals.push(...picked.signals.map((s) => ({ ...s, sport_key: sport.oddsKey })));
+      signals.push(...picked.signals.map((s) => ({ ...s, sport_key: sport.oddsKey, fee_rate: sportConfig.feeRate,
+        milestone_id: milestoneOf[s.event_ticker]?.id || null, milestone_type: milestoneOf[s.event_ticker]?.type || null })));
       Object.assign(report, {
-        oddsFetchedAt: fetchedAt, oddsCached: cached, games: games.length, kalshiEvents: matched.length + unmatched.length,
+        oddsFetchedAt: fetchedAt, oddsCached, fees, startMismatch, games: games.length, kalshiEvents: matched.length + unmatched.length,
         matched: matched.length, inWindow: inWindow.length, qualified: picked.signals.length,
         unmatched: unmatched.slice(0, 5)
       });
@@ -78,7 +105,7 @@ export async function runAutoTrading(env, now = Date.now()) {
     if (attempted >= config.maxOrdersPerRun) break;
     const size = await sizeNextTrade(env, config, signal);
     if (size.wait) { orders.push({ captureId: signal.capture_id, status: "WAITING_FOR_LAST_RESULT", reason: size.reason }); break; }
-    const order = await executeSignal(env, { ...config, contracts: size.contracts }, signal, now);
+    const order = await executeSignal(env, { ...config, contracts: size.contracts, feeRate: signal.fee_rate ?? config.feeRate }, signal, now);
     if (["ALREADY_HANDLED", "CONFLICTS_WITH_POSITION", "EVENT_MAX_TRADES"].includes(order.status)) continue; // doesn't use up this run's slots
     attempted += 1;
     if (order.status !== "ALREADY_HANDLED" && size.step !== null) await updateOrder(env, signal.capture_id, { ladder_step: size.step });

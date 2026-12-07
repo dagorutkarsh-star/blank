@@ -9,7 +9,7 @@
 // fee) against the same trade under the active take-profit with no stop. A stop-loss is switched on only when it has
 // beaten "no stop" over enough settled trades that the improvement is unlikely to be luck.
 import { ORDERS, loadState, saveState, updateOrder } from "./db.js";
-import { ORDER_PATH, bookQuote, kalshiRequest } from "./kalshi.js";
+import { bookQuote, heldPosition, milestoneLive, sellHolding } from "./kalshi.js";
 import { consensus, oddsForSport } from "./odds.js";
 import { clean, feePerContract, iso } from "./util.js";
 
@@ -149,6 +149,11 @@ function evolve(lab, config) {
 export async function ensureExitSchema(env) {
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS sports_marks (capture_id TEXT NOT NULL, ts TEXT NOT NULL, bid REAL, bid_size REAL, p REAL,
     PRIMARY KEY (capture_id, ts))`).run();
+  const { results: cols = [] } = await env.DB.prepare(`PRAGMA table_info(sports_marks)`).all();
+  const have = new Set(cols.map((c) => c.name));
+  for (const [name, type] of [["game_status", "TEXT"], ["period", "TEXT"], ["lead", "REAL"]]) {
+    if (!have.has(name)) await env.DB.prepare(`ALTER TABLE sports_marks ADD COLUMN ${name} ${type}`).run();
+  }
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS sports_exit_trades (capture_id TEXT PRIMARY KEY, created_at TEXT, ticker TEXT, entry REAL,
     contracts REAL, result TEXT, marks INTEGER, hold_pc REAL, baseline_pc REAL, outcomes TEXT)`).run();
 }
@@ -243,6 +248,22 @@ async function fairForPosition(env, config, row, cache) {
   }
 }
 
+// Kalshi live data for the game: status, and our team's lead when the bet backs one team (home/away known)
+async function liveState(row, cache) {
+  if (!row.milestone_id || !row.milestone_type) return null;
+  try {
+    if (!(row.milestone_id in cache)) cache[row.milestone_id] = await milestoneLive(row.milestone_type, row.milestone_id);
+    const d = cache[row.milestone_id];
+    if (!d) return null;
+    const home = Number(d.home_points), away = Number(d.away_points);
+    const lead = row.backs_home === 1 ? home - away : row.backs_home === 0 ? away - home : null;
+    return { status: String(d.status || ""), period: d.period === undefined ? null : `${d.period_type || ""}${d.period}${d.period_remaining_time ? ` ${d.period_remaining_time}` : ""}`,
+      lead: Number.isFinite(lead) ? lead : null };
+  } catch {
+    return null;
+  }
+}
+
 // Mark every open position and sell the ones the active policy says to exit. Runs every minute, even when halted.
 export async function monitorPositions(env, config, now = Date.now()) {
   await ensureExitSchema(env);
@@ -251,7 +272,7 @@ export async function monitorPositions(env, config, now = Date.now()) {
     .bind(config.paper ? 1 : 0).all();
   if (!rows.length) return [];
   const policy = await activePolicy(env, config);
-  const cache = {};
+  const cache = {}, liveCache = {};
   const ts = iso(Math.floor(now / 6e4) * 6e4);
   const out = [];
   for (const row of rows) {
@@ -260,10 +281,13 @@ export async function monitorPositions(env, config, now = Date.now()) {
       const outcome = row.outcome_side;
       const bid = outcome === "yes" ? quote.yesBid : quote.noBid;
       const bidSize = outcome === "yes" ? quote.yesBidSize : quote.noBidSize;
-      const started = row.start_time ? now >= Date.parse(row.start_time) : true;
+      const live = await liveState(row, liveCache);
+      // Kalshi's game status wins over the clock (late starts, delays); fall back to the scheduled start
+      const started = live?.status ? live.status !== "scheduled" : row.start_time ? now >= Date.parse(row.start_time) : true;
       const p = started ? NaN : await fairForPosition(env, config, row, cache);
-      await env.DB.prepare(`INSERT OR IGNORE INTO sports_marks (capture_id,ts,bid,bid_size,p) VALUES (?,?,?,?,?)`)
-        .bind(row.capture_id, ts, bid || null, bidSize || null, Number.isFinite(p) ? Math.round(p * 1e4) / 1e4 : null).run();
+      await env.DB.prepare(`INSERT OR IGNORE INTO sports_marks (capture_id,ts,bid,bid_size,p,game_status,period,lead) VALUES (?,?,?,?,?,?,?,?)`)
+        .bind(row.capture_id, ts, bid || null, bidSize || null, Number.isFinite(p) ? Math.round(p * 1e4) / 1e4 : null,
+          live?.status || null, live?.period || null, live?.lead ?? null).run();
       const peak = Math.max(Number(row.peak_bid || 0), bid || 0);
       if (peak > Number(row.peak_bid || 0)) await updateOrder(env, row.capture_id, { peak_bid: peak });
       const held = Number(row.fill_count) - Number(row.exit_contracts || 0);
@@ -297,18 +321,12 @@ async function sellPosition(env, config, row, quote, hit) {
     }
     sold = want; price = value / want; fee = feePerContract(price, want, config.feeRate) * want;
   } else {
-    // sell = the opposite book side of the buy, reduce-only, immediate-or-cancel at the floor price (YES terms)
-    const order = await kalshiRequest(config, "POST", ORDER_PATH, {
-      ticker: row.ticker, client_order_id: crypto.randomUUID(), side: row.book_side === "bid" ? "ask" : "bid", count: want.toFixed(2),
-      price: (outcome === "yes" ? floor : 1 - floor).toFixed(4), time_in_force: "immediate_or_cancel",
-      self_trade_prevention_type: "taker_at_cross", cancel_order_on_pause: true, reduce_only: true, exchange_index: -1
-    });
-    sold = Number(order.fill_count || 0);
-    if (sold > 0) {
-      const yesAvg = Number(order.average_fill_price);
-      price = outcome === "yes" ? yesAvg : 1 - yesAvg;
-      fee = Number(order.average_fee_paid || 0) * sold;
-    }
+    // documented sell (action "sell", reduce_only), never more than Kalshi says we actually hold on that side
+    const position = await heldPosition(config, row.ticker);
+    const actual = outcome === "yes" ? Math.max(0, position) : Math.max(0, -position);
+    const count = Math.min(want, Math.floor(actual + 1e-9));
+    if (count < 1) return { captureId: row.capture_id, status: "EXIT_NOTHING_HELD", reason: hit.reason, position };
+    ({ sold, price, fee } = await sellHolding(config, { ticker: row.ticker, outcome, count, floor }));
   }
   if (sold < 1) return { captureId: row.capture_id, status: "EXIT_NO_FILL", reason: hit.reason };
   const prevC = Number(row.exit_contracts || 0), prevP = Number(row.exit_price_dollars || 0), prevF = Number(row.exit_fee_dollars || 0);

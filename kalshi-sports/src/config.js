@@ -46,7 +46,8 @@ export function configFromEnv(env) {
     // trading window, the stand-in for BTC's minute :10-:49 window: pregame only
     minMinutesToStart: clamp(numberOr(env.SPORTS_MIN_MINUTES_TO_START, 10), 1, 600),
     maxHoursToStart: clamp(numberOr(env.SPORTS_MAX_HOURS_TO_START, 8), 0.25, 168),
-    feeRate: clamp(numberOr(env.SPORTS_FEE_RATE, 0.07), 0, 0.2),
+    feeRate: clamp(numberOr(env.SPORTS_FEE_RATE, 0.07), 0, 0.2), // taker rate; multiplied by each series' fee_multiplier
+    maxStartMismatchMinutes: clamp(numberOr(env.SPORTS_MAX_START_MISMATCH_MINUTES, 45), 5, 1440),
 
     // --- sizing & risk ---
     // each bet costs about SPORTS_BET_DOLLARS (0 = use SPORTS_ORDER_CONTRACTS), and never more than SPORTS_MAX_BET_DOLLARS

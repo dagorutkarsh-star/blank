@@ -155,3 +155,56 @@ export async function validateLiquidity(ticker, outcome, contracts, approvedPric
   if (available + 1e-9 < Math.min(contracts, 1)) throw new Error(`INSUFFICIENT_LIVE_LIQUIDITY:${available.toFixed(2)}/${contracts}`);
   return available;
 }
+
+// ---- learned from the official Kalshi OpenAPI spec (via github.com/austron24/kalshi-cli) ----
+
+// Fee structure of a series: sports series are "quadratic_with_maker_fees" (resting orders pay a fee too).
+export async function seriesFees(series) {
+  const s = (await publicJson(`/series/${encodeURIComponent(series)}`)).series || {};
+  return { feeType: s.fee_type || "quadratic", multiplier: Number(s.fee_multiplier ?? 1) };
+}
+
+// Kalshi's own record of the game: official start time, and an id for live score/status.
+export async function eventMilestone(eventTicker) {
+  const data = await publicJson(`/milestones?related_event_ticker=${encodeURIComponent(eventTicker)}&limit=5`);
+  const m = (data.milestones || []).find((x) => (x.primary_event_tickers || []).includes(eventTicker)) || (data.milestones || [])[0];
+  return m ? { id: m.id, type: m.type, start: m.start_date, title: m.title } : null;
+}
+
+// { status: scheduled|inprogress|final..., home_points, away_points, period, period_remaining_time, winner }
+export async function milestoneLive(type, id) {
+  return (await publicJson(`/live_data/${encodeURIComponent(type)}/milestone/${encodeURIComponent(id)}`)).live_data?.details || null;
+}
+
+// Contracts actually held on Kalshi: positive = YES, negative = NO.
+export async function heldPosition(config, ticker) {
+  const data = await kalshiRequest(config, "GET", `/portfolio/positions?ticker=${encodeURIComponent(ticker)}&count_filter=position`);
+  const p = (data.market_positions || []).find((x) => x.ticker === ticker);
+  return p ? Number(p.position_fp ?? p.position ?? 0) : 0;
+}
+
+// Documented sell: action "sell" on the side we hold, reduce-only (can never open the opposite position),
+// immediate-or-cancel at a floor price. Returns { sold, price, fee } using the order's real fills.
+export async function sellHolding(config, { ticker, outcome, count, floor }) {
+  const clientOrderId = crypto.randomUUID();
+  const body = {
+    ticker, client_order_id: clientOrderId, side: outcome, action: "sell", count, type: "limit",
+    [`${outcome}_price_dollars`]: floor.toFixed(4), time_in_force: "immediate_or_cancel", reduce_only: true, cancel_order_on_pause: true
+  };
+  const order = (await kalshiRequest(config, "POST", "/portfolio/orders", body)).order || {};
+  const sold = Number(order.fill_count_fp ?? order.fill_count ?? 0);
+  if (!(sold > 0)) return { sold: 0, price: 0, fee: 0, orderId: order.order_id };
+  let price = floor;
+  try {
+    const fills = (await kalshiRequest(config, "GET", `/portfolio/fills?order_id=${encodeURIComponent(order.order_id)}&limit=100`)).fills || [];
+    let qty = 0, value = 0;
+    for (const f of fills) {
+      const raw = outcome === "yes" ? (f.yes_price_fixed ?? f.yes_price) : (f.no_price_fixed ?? f.no_price);
+      const p = typeof raw === "string" ? Number(raw) : Number(raw) >= 1 ? Number(raw) / 100 : Number(raw);
+      if (p > 0) { qty += Number(f.count); value += Number(f.count) * p; }
+    }
+    if (qty > 0) price = value / qty;
+  } catch {} // fills not visible yet: book at the floor (the worst price the order allowed)
+  const fee = Number(order.taker_fees_dollars ?? Number(order.taker_fees || 0) / 100) || 0;
+  return { sold, price, fee, orderId: order.order_id };
+}

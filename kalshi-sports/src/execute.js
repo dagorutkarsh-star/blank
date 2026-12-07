@@ -58,11 +58,12 @@ async function claimSignal(env, signal, config, now) {
   const bookSide = outcome === "yes" ? "bid" : "ask";
   const result = await env.DB.prepare(`INSERT OR IGNORE INTO ${ORDERS}
     (capture_id,paper,lane_id,event_ticker,ticker,game,team,backs,start_time,outcome_side,book_side,signal_probability,signal_edge,
-     signal_price_dollars,books,contracts,sport_key,odds_game_id,status,attempts,created_at,updated_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'CLAIMED',1,?,?)`).bind(
+     signal_price_dollars,books,contracts,sport_key,odds_game_id,milestone_id,milestone_type,backs_home,fee_rate,status,attempts,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'CLAIMED',1,?,?)`).bind(
     signal.capture_id, config.paper ? 1 : 0, signal.lane_id, signal.event_ticker, signal.ticker, signal.game, signal.team, signal.backs || null,
     signal.start_time, outcome, bookSide, signal.probability, signal.edge, signal.ask, signal.books ?? null, config.contracts,
-    signal.sport_key || null, signal.odds_game_id || null, iso(now), iso(now)
+    signal.sport_key || null, signal.odds_game_id || null, signal.milestone_id || null, signal.milestone_type || null,
+    signal.backs_home ?? null, config.feeRate, iso(now), iso(now)
   ).run();
   if (Number(result.meta?.changes || 0) !== 1) return null;
   return { outcome, bookSide };
