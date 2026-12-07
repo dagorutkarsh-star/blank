@@ -162,3 +162,35 @@ test("replay and stop learning need evidence", () => {
   assert.equal(learnedStop({ candidates: { a: c(100, 0.01, 0.3) } }, cfg), null, "improvement within noise");
   assert.deepEqual(learnedStop({ candidates: { a: c(100, 0.08, 0.3) } }, cfg), { kind: "loss", x: 0.4 });
 });
+
+import { estimatedStart } from "../src/match.js";
+import { creditBudget } from "../src/odds.js";
+import { fakeD1 as d1 } from "./helpers.js";
+
+test("start times: cricket tickers carry ET time; others use expiry - 3h", () => {
+  assert.equal(new Date(estimatedStart("KXTESTMATCH-26DEC082120NZAUS", { expected_expiration_time: "2026-12-14T02:20:00Z" })).toISOString(), "2026-12-09T02:20:00.000Z");
+  assert.equal(new Date(estimatedStart("KXWODIMATCH-26JUL192330AUSSRI")).toISOString(), "2026-07-20T03:30:00.000Z", "summer time: ET = UTC-4");
+  assert.equal(new Date(estimatedStart("KXNFLGAME-26DEC07DALSEA", { expected_expiration_time: "2026-12-08T04:15:00Z" })).toISOString(), "2026-12-08T01:15:00.000Z");
+});
+
+test("cricket draw market maps to the books' Draw outcome", () => {
+  assert.equal(outcomeForLabel("Draw/Tie", ["New Zealand", "Australia", "Draw"]), "Draw");
+  assert.equal(outcomeForLabel("New Zealand", ["New Zealand", "Australia", "Draw"]), "New Zealand");
+});
+
+test("credit budget spreads what is left until the reset and funds sports in priority order", async () => {
+  const env = { DB: d1() };
+  const cfg = { ...configFromEnv({}), oddsRegions: "eu", oddsResetDay: 1, oddsCreditFloor: 15, oddsRefreshSeconds: 1800 };
+  const now = Date.parse("2026-12-07T12:00:00Z"); // 588 h until Jan 1
+  await creditBudget(env, cfg, now); // creates the table
+  env.DB._db.prepare(`INSERT INTO sports_odds_cache (sport_key,fetched_at,body,credits_remaining) VALUES ('x',?,'[]','483')`).run(new Date(now).toISOString());
+  const b = await creditBudget(env, cfg, now);
+  assert.equal(b.summary.remaining, 483);
+  // (483-15)/588 = 0.80 refreshes/hour -> at most 1 sport can be kept within 2h-fresh odds
+  assert.equal(b.affordableSports(4), 1);
+  assert.ok(b.refreshSeconds(1) >= 4400 && b.refreshSeconds(1) <= 4600, String(b.refreshSeconds(1)));
+  env.DB._db.prepare(`UPDATE sports_odds_cache SET credits_remaining='19000'`).run();
+  const rich = await creditBudget(env, cfg, now);
+  assert.equal(rich.affordableSports(4), 4);
+  assert.equal(rich.refreshSeconds(4), 1800, "plenty of credits: configured 30-min refresh");
+});

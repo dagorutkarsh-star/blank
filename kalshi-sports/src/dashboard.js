@@ -60,7 +60,7 @@ export function dashboardHtml() {
   <main>
     <div id="alerts"></div>
     <div class="tiles" id="tiles"></div>
-    <section><h2>Live Kalshi markets <span class="muted" id="liveAt" style="text-transform:none;letter-spacing:0;font-weight:400"></span></h2><div class="scroll" id="live"></div></section>
+    <section><h2>Live Kalshi markets <span class="muted" id="liveAt" style="text-transform:none;letter-spacing:0;font-weight:400"></span></h2><div id="liveFilter" style="margin-bottom:10px;display:flex;gap:6px;flex-wrap:wrap"></div><div class="scroll" id="live"></div></section>
     <section><h2>Open positions</h2><div class="scroll" id="open"></div></section>
     <section><h2>Kalshi account (live, read-only)</h2><div class="scroll" id="account"></div></section>
     <div class="grid2">
@@ -177,17 +177,24 @@ function gameStatus(g) {
   return when(g.start) + '<br><span class="muted">' + (mins > 0 ? (mins < 120 ? "in " + mins + " min" : "in " + Math.round(mins / 60) + " h") : "started") + "</span>";
 }
 
+let liveFilter = localStorage.getItem("ksb_sport") || "All";
 function renderLive(d) {
+  const sportsSeen = ["All", ...new Set((d.games || []).map((g) => g.sport))];
+  if (!sportsSeen.includes(liveFilter)) liveFilter = "All";
+  $("liveFilter").innerHTML = sportsSeen.map((s) => '<button data-s="' + esc(s) + '"' + (s === liveFilter ? ' class="primary"' : "") + ">" + esc(s) + " " +
+    (s === "All" ? (d.games || []).length : (d.games || []).filter((g) => g.sport === s).length) + "</button>").join(" ");
+  for (const b of $("liveFilter").querySelectorAll("button")) b.onclick = () => { liveFilter = b.dataset.s; localStorage.setItem("ksb_sport", liveFilter); renderLive(d); };
+  d = { ...d, games: (d.games || []).filter((g) => liveFilter === "All" || g.sport === liveFilter) };
   $("liveAt").textContent = "· updated " + new Date(d.at).toLocaleTimeString() + " · refreshes every 10s";
   const rows = [];
   for (const g of d.games || []) {
     g.sides.forEach((s, i) => {
       const last = i === g.sides.length - 1;
       rows.push("<tr" + (last ? ' class="gap"' : "") + ">" +
-        (i === 0 ? '<td rowspan="' + g.sides.length + '">' + gameStatus(g) + "</td>" : "") +
+        (i === 0 ? '<td rowspan="' + g.sides.length + '"><span class="muted">' + esc(g.sport) + (g.traded ? "" : " · watch only") + "</span><br>" + gameStatus(g) + "</td>" : "") +
         '<td class="team">' + esc(s.team) + "</td>" +
         "<td>" + cents(s.yesBid) + " " + qty(s.yesBidSize) + "</td><td>" + cents(s.yesAsk) + " " + qty(s.yesAskSize) + "</td>" +
-        "<td>" + cents(s.last) + " " + up(s.last !== null && s.previous !== null ? s.last - s.previous : null) + "</td>" +
+        "<td>" + cents(s.last) + " " + up(s.last > 0 && s.previous > 0 ? s.last - s.previous : null) + "</td>" +
         "<td>" + (s.fair !== undefined && s.fair !== null ? pct(s.fair) : '<span class="muted">–</span>') + "</td>" +
         (i === 0 ? '<td rowspan="' + g.sides.length + '">' + (g.best ? (g.best.edge > 0 ? '<span class="pos">+' : '<span class="muted">') + (g.best.edge * 100).toFixed(1) + "¢</span> " +
           '<span class="muted">' + esc(g.best.side + " " + g.best.team) + " @ " + cents(g.best.ask) + "</span>" : '<span class="muted">' + (g.matched ? "no odds yet" : "not matched") + "</span>") +
@@ -199,7 +206,7 @@ function renderLive(d) {
   }
   const errs = (d.errors || []).map((e) => '<p class="neg">' + esc(e.sport + ": " + e.error) + "</p>").join("");
   $("live").innerHTML = errs + (rows.length ? "<table><thead><tr><th>When</th><th>Team (YES)</th><th>Bid</th><th>Ask</th><th>Last · day</th><th>Books' fair</th><th>Best edge now</th><th>24h vol</th><th>Open int.</th><th>Bot</th></tr></thead><tbody>" + rows.join("") + "</tbody></table>"
-    : '<p class="muted">No open games in the next 8 days.</p>');
+    : '<p class="muted">No open games in the next 8 days for this filter.</p>');
   if (d.account) renderAccount(d.account);
 }
 

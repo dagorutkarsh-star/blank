@@ -19,7 +19,13 @@ SPORTS_TRADING_ENABLED = "true"
 # SPORTS_LIVE_ACK = "I_UNDERSTAND_LIVE_KALSHI_ORDERS"   # required (plus PAPER_MODE=false) for real orders
 
 # ---- which sports: <the-odds-api sport key>:<Kalshi series ticker>, comma separated ----
-SPORTS_MAP = "americanfootball_nfl:KXNFLGAME"   # free Odds API plan: NFL only (about 300 credits a month)
+# priority order: when the free Odds API credits are tight, earlier sports get fresh odds first
+SPORTS_MAP = "americanfootball_nfl:KXNFLGAME,basketball_nba:KXNBAGAME,icehockey_nhl:KXNHLGAME,cricket_test_match:KXTESTMATCH,cricket_odi:KXODIMATCH"
+# shown live on the dashboard, never traded (women's cricket shares team names with the men's game)
+LIVE_DISPLAY_ONLY_SERIES = "Women's ODI:KXWODIMATCH,Women's Test:KXWTESTMATCH"
+# credits are spread evenly until this day of the month (Odds API monthly reset); never spend below the floor
+ODDS_CREDITS_RESET_DAY = "1"
+ODDS_CREDIT_FLOOR = "15"
 
 # ---- strategy gates (same meaning as the BTC live bot) ----
 SPORTS_MIN_PROBABILITY = "0.60"

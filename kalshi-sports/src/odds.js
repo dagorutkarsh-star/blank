@@ -85,3 +85,25 @@ export async function oddsForSport(env, config, sportKey, now = Date.now(), { ca
     .bind(sportKey, fetchedAt, JSON.stringify(slim), response.headers.get("x-requests-remaining")).run();
   return { games: slim, fetchedAt, cached: false };
 }
+
+// Spread the plan's credits evenly until the monthly reset so they never run out.
+// Each refresh of one sport costs one credit per region. Returns helpers used by the scan.
+export async function creditBudget(env, config, now = Date.now()) {
+  await ensureOddsSchema(env);
+  const row = await env.DB.prepare(`SELECT MIN(CAST(credits_remaining AS INTEGER)) AS left FROM sports_odds_cache
+    WHERE credits_remaining IS NOT NULL AND fetched_at >= ?`).bind(new Date(now - 3 * 864e5).toISOString()).first();
+  const remaining = row?.left === null || row?.left === undefined ? null : Number(row.left);
+  const d = new Date(now);
+  let reset = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), config.oddsResetDay);
+  if (reset <= now) reset = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, config.oddsResetDay);
+  const hoursLeft = Math.max(1, (reset - now) / 36e5);
+  const regions = String(config.oddsRegions).split(",").filter(Boolean).length || 1;
+  // unknown remaining (first call ever): allow the configured pace
+  const perHour = remaining === null ? Infinity : Math.max(0, remaining - config.oddsCreditFloor) / hoursLeft / regions; // sport-refreshes per hour
+  const MAX_USEFUL_REFRESH = 2 * 3600; // older than this, odds are too stale to trade on: fund fewer sports instead
+  return {
+    summary: { remaining, hoursUntilReset: Math.round(hoursLeft), sportRefreshesPerHour: Number.isFinite(perHour) ? Math.round(perHour * 100) / 100 : null },
+    affordableSports: (n) => (perHour === Infinity ? n : Math.min(n, Math.floor((perHour * MAX_USEFUL_REFRESH) / 3600))),
+    refreshSeconds: (k) => (perHour === Infinity || k === 0 ? config.oddsRefreshSeconds : Math.max(config.oddsRefreshSeconds, Math.ceil((3600 * k) / perHour)))
+  };
+}

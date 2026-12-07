@@ -3,17 +3,31 @@ import { parseRules } from "./exits.js";
 
 export const LIVE_ACK = "I_UNDERSTAND_LIVE_KALSHI_ORDERS";
 
+const LABELS = { americanfootball_nfl: "NFL", basketball_nba: "NBA", icehockey_nhl: "NHL", americanfootball_ncaaf: "NCAAF", basketball_ncaab: "NCAAB",
+  baseball_mlb: "MLB", cricket_test_match: "Cricket Test", cricket_odi: "Cricket ODI", cricket_international_t20: "Cricket T20I", cricket_ipl: "IPL",
+  cricket_psl: "PSL", cricket_big_bash: "Big Bash" };
+
 export function parseSportsMap(value) {
-  // "americanfootball_nfl:KXNFLGAME,basketball_nba:KXNBAGAME" -> [{ oddsKey, series }]
+  // "americanfootball_nfl:KXNFLGAME,cricket_odi:KXODIMATCH|KXWODIMATCH" -> [{ oddsKey, series, label }]
+  // (several Kalshi series can share one odds feed, which is fetched, and paid for, once)
   return String(value || "")
     .split(",")
     .map((pair) => pair.trim())
     .filter(Boolean)
-    .map((pair) => {
-      const [oddsKey, series] = pair.split(":").map((v) => (v || "").trim());
-      return { oddsKey, series: series.toUpperCase() };
+    .flatMap((pair) => {
+      const [oddsKey, seriesList] = pair.split(":").map((v) => (v || "").trim());
+      return String(seriesList || "").split("|").map((s) => s.trim().toUpperCase()).filter(Boolean)
+        .map((series) => ({ oddsKey, series, label: LABELS[oddsKey] || oddsKey }));
     })
     .filter((s) => s.oddsKey && s.series);
+}
+
+// "Women's ODI:KXWODIMATCH,Women's Test:KXWTESTMATCH" -> shown on the live dashboard only, never traded
+export function parseDisplayOnly(value) {
+  return String(value || "").split(",").map((p) => p.trim()).filter(Boolean).map((p) => {
+    const i = p.lastIndexOf(":");
+    return i > 0 ? { label: p.slice(0, i).trim(), series: p.slice(i + 1).trim().toUpperCase(), oddsKey: null } : { label: p.toUpperCase(), series: p.toUpperCase(), oddsKey: null };
+  });
 }
 
 export function configFromEnv(env) {
@@ -28,6 +42,7 @@ export function configFromEnv(env) {
     privateKey: String(env.KALSHI_LIVE_PRIVATE_KEY || ""),
     oddsApiKey: String(env.ODDS_API_KEY || "").trim(),
     sports,
+    displayOnly: parseDisplayOnly(env.LIVE_DISPLAY_ONLY_SERIES),
 
     // --- strategy gates (BTC live bot equivalents) ---
     minProbability: clamp(numberOr(env.SPORTS_MIN_PROBABILITY, 0.6), 0.5, 0.99),
@@ -85,6 +100,8 @@ export function configFromEnv(env) {
     // --- odds feed ---
     oddsRegions: String(env.ODDS_REGIONS || "us,eu"),
     oddsRefreshSeconds: clamp(Math.floor(numberOr(env.ODDS_REFRESH_SECONDS, 900)), 60, 86400),
+    oddsResetDay: clamp(Math.floor(numberOr(env.ODDS_CREDITS_RESET_DAY, 1)), 1, 28),
+    oddsCreditFloor: clamp(Math.floor(numberOr(env.ODDS_CREDIT_FLOOR, 15)), 0, 100000),
     oddsMaxAgeSeconds: clamp(Math.floor(numberOr(env.ODDS_MAX_AGE_SECONDS, 1200)), 60, 86400),
     alertMinContracts: Math.max(1, Math.floor(numberOr(env.SPORTS_ALERT_MIN_CONTRACTS, 1)))
   };

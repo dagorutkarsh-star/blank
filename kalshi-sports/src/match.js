@@ -31,7 +31,7 @@ export function labelMatchesTeam(label, team) {
 export function outcomeForLabel(label, outcomeNames) {
   // -> the single sportsbook outcome name this label means, or null
   const words = tokens(label);
-  if (words.length === 1 && DRAW_LABELS.has(words[0])) return outcomeNames.find((n) => DRAW_LABELS.has(n.toLowerCase())) || null;
+  if (words.length && words.every((w) => DRAW_LABELS.has(w))) return outcomeNames.find((n) => DRAW_LABELS.has(n.toLowerCase())) || null;
   const hits = outcomeNames.filter((n) => !DRAW_LABELS.has(n.toLowerCase()) && labelMatchesTeam(label, n));
   return hits.length === 1 ? hits[0] : null;
 }
@@ -88,4 +88,25 @@ export function matchEvents(kalshiMarkets, games) {
     else unmatched.push({ event, reason: candidates.length ? "AMBIGUOUS" : "NO_SPORTSBOOK_GAME", labels: markets.map(marketLabel) });
   }
   return { matched, unmatched };
+}
+
+// US-Eastern wall-clock time -> UTC ms (handles DST)
+function etWallToUtc(y, mo, d, hh, mm) {
+  let guess = Date.UTC(y, mo, d, hh, mm) + 5 * 36e5;
+  for (let i = 0; i < 2; i += 1) {
+    const p = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", year: "numeric", month: "numeric", day: "numeric",
+      hour: "numeric", minute: "numeric", hourCycle: "h23" }).formatToParts(new Date(guess)).map((x) => [x.type, x.value]));
+    const shown = Date.UTC(Number(p.year), Number(p.month) - 1, Number(p.day), Number(p.hour), Number(p.minute));
+    guess += Date.UTC(y, mo, d, hh, mm) - shown;
+  }
+  return guess;
+}
+
+// Best estimate of a game's start without extra calls. Tickers that carry a time ("KXTESTMATCH-26DEC082120NZAUS" =
+// Dec 8 21:20 ET) are exact; otherwise game markets expire ~3h after the start (fine for NFL/NBA/NHL, not cricket).
+export function estimatedStart(eventTicker, market = {}) {
+  const t = /-(\d{2})([A-Z]{3})(\d{2})(\d{2})(\d{2})(?=[A-Z])/.exec(String(eventTicker || ""));
+  if (t && t[2] in MONTHS && Number(t[4]) < 24 && Number(t[5]) < 60) return etWallToUtc(2000 + Number(t[1]), MONTHS[t[2]], Number(t[3]), Number(t[4]), Number(t[5]));
+  const exp = Date.parse(market.expected_expiration_time || market.occurrence_datetime || "");
+  return exp > 0 ? exp - 3 * 36e5 : NaN;
 }

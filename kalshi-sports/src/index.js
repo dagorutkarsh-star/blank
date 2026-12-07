@@ -3,8 +3,8 @@ import { configFromEnv, liveOrdersAllowed } from "./config.js";
 import { ORDERS, ensureSchema, loadState, saveState, updateOrder } from "./db.js";
 import { eventPositions, executeSignal, processResting } from "./execute.js";
 import { bookQuote, eventMilestone, seriesFees, seriesMarkets } from "./kalshi.js";
-import { matchEvents } from "./match.js";
-import { oddsForSport } from "./odds.js";
+import { estimatedStart, matchEvents } from "./match.js";
+import { creditBudget, oddsForSport } from "./odds.js";
 import { lossGuard, notify, settleOrders, sizeNextTrade } from "./settle.js";
 import { exitLabReport, monitorPositions, runExitLab } from "./exits.js";
 import { emptyRejections, eventsInWindow, pickTrades } from "./strategy.js";
@@ -31,9 +31,8 @@ const SIX_HOURS = 6 * 36e5;
 export function gamesNearWindow(markets, config, now = Date.now()) {
   const events = new Set();
   for (const m of markets) {
-    const exp = Date.parse(m.expected_expiration_time || m.occurrence_datetime || "");
-    if (!(exp > 0)) { events.add(m.event_ticker); continue; } // unknown: assume it may be near
-    const start = exp - 3 * 36e5;
+    const start = estimatedStart(m.event_ticker, m);
+    if (!(start > 0)) { events.add(m.event_ticker); continue; } // unknown: assume it may be near
     if (start >= now + (config.minMinutesToStart - 60) * 6e4 && start <= now + (config.maxHoursToStart + 1) * 36e5) events.add(m.event_ticker);
   }
   return events.size;
@@ -44,13 +43,29 @@ export async function scan(env, config, now = Date.now()) {
   const signals = [], sports = [];
   const rejected = emptyRejections();
   let booksLeft = MAX_BOOKS_PER_RUN;
-  for (const sport of config.sports) {
+  // Kalshi markets for every sport first (free), then decide which sports may spend Odds API credits this run
+  const listings = await Promise.all(config.sports.map((sport) => seriesMarkets(sport.series).then((m) => ({ m }), (e) => ({ e }))));
+  const near = listings.map((l) => (l.m ? gamesNearWindow(l.m, config, now) : 0));
+  const budget = await creditBudget(env, config, now);
+  // sports with games coming up, in SPORTS_MAP order (first = highest priority); the budget decides how many get fresh odds
+  const activeKeys = [...new Set(config.sports.filter((s, i) => near[i] > 0).map((s) => s.oddsKey))];
+  const fundedKeys = new Set(activeKeys.slice(0, budget.affordableSports(activeKeys.length)));
+  const funded = new Set(config.sports.map((s, i) => i).filter((i) => fundedKeys.has(config.sports[i].oddsKey)));
+  const refreshSeconds = budget.refreshSeconds(fundedKeys.size);
+  for (const [i, sport] of config.sports.entries()) {
     const report = { sport: sport.oddsKey, series: sport.series };
     try {
-      const [markets, fees] = await Promise.all([seriesMarkets(sport.series), cached(env, `fees:${sport.series}`, SIX_HOURS, () => seriesFees(sport.series))]);
-      // Odds API credits are spent only when some game of this series is close to its trading window
-      const nearWindow = gamesNearWindow(markets, config, now);
-      const { games, fetchedAt, cached: oddsCached } = await oddsForSport(env, config, sport.oddsKey, now, { cacheOnly: nearWindow === 0 });
+      // a game near the window in ANY series sharing this odds feed keeps the feed fresh for all of them
+      if (!funded.has(i) && fundedKeys.has(sport.oddsKey)) funded.add(i);
+      if (listings[i].e) throw listings[i].e;
+      const markets = listings[i].m;
+      const fees = await cached(env, `fees:${sport.series}`, SIX_HOURS, () => seriesFees(sport.series));
+      // Odds API credits are spent only when this sport has a game near its trading window AND the budget allows it
+      const nearWindow = near[i];
+      const { games, fetchedAt, cached: oddsCached } = await oddsForSport(env, { ...config, oddsRefreshSeconds: refreshSeconds }, sport.oddsKey, now,
+        { cacheOnly: !funded.has(i) });
+      report.label = sport.label;
+      report.budget = nearWindow === 0 ? "no games near" : funded.has(i) ? `fresh odds every ${Math.round(refreshSeconds / 60)} min` : "unfunded: over the credit budget";
       // fees from the series itself (sports: quadratic_with_maker_fees x multiplier); unknown structures are not traded
       if (!["quadratic", "quadratic_with_maker_fees"].includes(fees.feeType)) throw new Error(`UNSUPPORTED_FEE_TYPE:${fees.feeType}`);
       const sportConfig = { ...config, feeRate: config.feeRate * fees.multiplier };
@@ -85,7 +100,7 @@ export async function scan(env, config, now = Date.now()) {
     sports.push(report);
   }
   signals.sort((a, b) => b.edge - a.edge);
-  return { signals, rejected, sports };
+  return { signals, rejected, sports, credits: budget.summary };
 }
 
 export async function runAutoTrading(env, now = Date.now()) {
@@ -224,6 +239,13 @@ export default {
           url.searchParams.get("account") === "0" ? null : liveAccount(config)
         ]);
         return json({ ...markets, account });
+      }
+      if (url.pathname === "/odds/sports" && request.method === "GET") {
+        // Odds API sport keys (this endpoint costs no credits)
+        const r = await fetch(`https://api.the-odds-api.com/v4/sports?all=true&apiKey=${encodeURIComponent(env.ODDS_API_KEY || "")}`);
+        const list = await r.json();
+        const q = (url.searchParams.get("q") || "").toLowerCase();
+        return json(Array.isArray(list) ? list.filter((s) => !q || `${s.key} ${s.title} ${s.group}`.toLowerCase().includes(q)) : list);
       }
       if (url.pathname === "/exits" && request.method === "GET") { await ensureSchema(env); return json(await exitLabReport(env, configFromEnv(env))); }
     } catch (error) {

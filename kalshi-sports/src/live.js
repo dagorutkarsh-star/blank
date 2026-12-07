@@ -3,7 +3,7 @@
 // score/status from Kalshi milestones, and the bot's own bets on it. Plus the Kalshi account (read-only) when keys exist.
 import { ORDERS } from "./db.js";
 import { eventMilestone, kalshiRequest, milestoneLive, seriesMarkets } from "./kalshi.js";
-import { eventDateUtc, matchEvents, marketLabel } from "./match.js";
+import { estimatedStart, eventDateUtc, matchEvents, marketLabel } from "./match.js";
 import { consensus, oddsForSport } from "./odds.js";
 import { clean, feePerContract } from "./util.js";
 
@@ -25,7 +25,7 @@ function sideQuote(m) {
 
 // metaCache(key, maxAgeMs, loader): the D1-backed cache from index.js (milestones change rarely)
 export async function liveMarkets(env, config, metaCache, now = Date.now()) {
-  const key = config.sports.map((s) => s.series).join(",") + (config.paper ? ":p" : ":l");
+  const key = [...config.sports, ...(config.displayOnly || [])].map((s) => s.series).join(",") + (config.paper ? ":p" : ":l");
   if (liveCache.value && liveCache.key === key && now - liveCache.at < LIVE_CACHE_MS) return liveCache.value;
   const games = [];
   const errors = [];
@@ -35,11 +35,11 @@ export async function liveMarkets(env, config, metaCache, now = Date.now()) {
     .bind(config.paper ? 1 : 0).all().catch(() => ({ results: [] }));
   const betsByEvent = Object.fromEntries(bets.map((b) => [b.event_ticker, b]));
   let liveCalls = 0;
-  for (const sport of config.sports) {
+  for (const sport of [...config.sports, ...(config.displayOnly || [])]) {
     try {
       const [markets, odds] = await Promise.all([
         seriesMarkets(sport.series),
-        oddsForSport(env, config, sport.oddsKey, now, { cacheOnly: true }) // cached odds only: no credits
+        sport.oddsKey ? oddsForSport(env, config, sport.oddsKey, now, { cacheOnly: true }) : { games: [], fetchedAt: null } // cached odds only: no credits
       ]);
       const active = markets.filter((m) => ["active", "open"].includes(m.status));
       const { matched } = matchEvents(active, odds.games || []);
@@ -50,10 +50,11 @@ export async function liveMarkets(env, config, metaCache, now = Date.now()) {
         byEvent.get(m.event_ticker).push(m);
       }
       for (const [event, ms] of byEvent) {
-        const exp = Math.min(...ms.map((m) => Date.parse(m.expected_expiration_time || m.occurrence_datetime || "") || Infinity));
-        let start = Number.isFinite(exp) ? exp - 3 * 36e5 : eventDateUtc(event);
+        let start = estimatedStart(event, ms[0]);
+        if (!(start > 0)) start = eventDateUtc(event);
         if (start - now > 8 * 864e5) continue; // next 8 days only
-        const sides = ms.map(sideQuote);
+        if (now - start > 6 * 864e5) continue; // long-finished games still listed as open
+        const sides = ms.map(sideQuote).sort((a, b) => /draw|tie/i.test(a.team) - /draw|tie/i.test(b.team)); // draw last
         // fair value from the cached sportsbook consensus (age shown; never refreshed from here)
         const match = matchByEvent[event];
         let fair = null, oddsAgeMin = null;
@@ -78,7 +79,7 @@ export async function liveMarkets(env, config, metaCache, now = Date.now()) {
           }
           s.fair = p;
         }
-        games.push({ sport: sport.oddsKey, series: sport.series, event, title: sides.map((s) => s.team).join(" vs "), start: new Date(start).toISOString(),
+        games.push({ sport: sport.label || sport.oddsKey, series: sport.series, traded: Boolean(sport.oddsKey), event, title: sides.map((s) => s.team).join(" vs "), start: new Date(start).toISOString(),
           sides, best, oddsAgeMin, matched: Boolean(match), bets: betsByEvent[event] || null, live: null });
       }
     } catch (error) {
