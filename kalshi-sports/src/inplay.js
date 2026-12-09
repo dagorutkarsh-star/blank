@@ -256,7 +256,7 @@ export async function inplayScan(env, config, listings, lab, metaCache, now = Da
     if (calls >= config.inplayMaxGames) break;
     const codes = g.markets.map((m) => marketCode(g.event, m.ticker));
     const sides = eventSides(g.event, codes);
-    const view = { event: g.event, sport: g.sport.label, title: g.markets.map(marketLabel).join(" vs ") };
+    const view = { event: g.event, sport: g.sport.label, title: g.markets.map(marketLabel).sort((a, b) => /draw|tie/i.test(a) - /draw|tie/i.test(b)).join(" vs ") };
     let ms = null, d = null;
     try {
       ms = await metaCache(`ms:${g.event}`, 6 * 36e5, () => eventMilestone(g.event));

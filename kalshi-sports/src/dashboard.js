@@ -19,7 +19,7 @@ export function dashboardHtml() {
   .badge { padding:3px 9px; border-radius:999px; font-size:12px; font-weight:650; border:1px solid currentColor; }
   .PAPER { color:var(--accent); } .LIVE { color:var(--neg); } .LOCKED,.DISABLED,.HALTED { color:var(--warn); }
   .muted { color:var(--muted); } .pos { color:var(--pos); } .neg { color:var(--neg); }
-  main { padding:18px 20px 40px; display:grid; gap:18px; max-width:1300px; margin:0 auto; }
+  main { padding:18px 20px 40px; display:grid; grid-template-columns:minmax(0,1fr); gap:18px; max-width:1300px; margin:0 auto; }
   .tiles { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; }
   .tile, section { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px 16px; }
   .tile .k { color:var(--muted); font-size:12px; } .tile .v { font-size:22px; font-weight:650; margin-top:4px; font-variant-numeric:tabular-nums; }
@@ -41,6 +41,10 @@ export function dashboardHtml() {
   tr.gap td { border-bottom:2px solid var(--line); }
   .right { margin-left:auto; display:flex; gap:8px; align-items:center; }
   #login { max-width:460px; margin:12vh auto; }
+  [hidden] { display:none !important; }
+  main > *, .grid2 > * { min-width:0; }
+  .tabs { display:flex; gap:4px; } .tabs button { border-radius:8px; } .tabs button.on { background:var(--accent); border-color:var(--accent); color:#fff; }
+  .out { font-weight:650; font-size:12px; } .WON { color:var(--pos); } .LOST { color:var(--neg); } .OPEN,.PENDING { color:var(--accent); } .TIE,.VOID,.NOT_FILLED { color:var(--muted); }
 </style>
 </head>
 <body>
@@ -55,9 +59,10 @@ export function dashboardHtml() {
 <div id="app" hidden>
   <header>
     <h1>Kalshi Sports Bot</h1><span id="mode" class="badge"></span><span id="halt" class="badge HALTED" hidden></span>
+    <nav class="tabs"><button id="tabBtnOverview" class="on">Overview</button><button id="tabBtnHistory">Bet history</button></nav>
     <div class="right"><span id="updated" class="muted"></span><button id="refresh">Refresh</button><button id="logout">Sign out</button></div>
   </header>
-  <main>
+  <main id="tabOverview">
     <div id="alerts"></div>
     <div class="tiles" id="tiles"></div>
     <section><h2>Live Kalshi markets <span class="muted" id="liveAt" style="text-transform:none;letter-spacing:0;font-weight:400"></span></h2><div id="liveFilter" style="margin-bottom:10px;display:flex;gap:6px;flex-wrap:wrap"></div><div class="scroll" id="live"></div></section>
@@ -70,6 +75,16 @@ export function dashboardHtml() {
     <section><h2>In-play model (live matches)</h2><div id="inplay"></div></section>
     <section><h2>Recent trades</h2><div class="scroll" id="recent"></div></section>
     <section><h2>Stop-loss lab (learning)</h2><div class="scroll" id="lab"></div></section>
+  </main>
+  <main id="tabHistory" hidden>
+    <div class="tiles" id="histTiles"></div>
+    <div class="grid2">
+      <section><h2>By sport</h2><div class="scroll" id="histSport"></div></section>
+      <section><h2>Pregame vs in-play</h2><div class="scroll" id="histMode"></div></section>
+    </div>
+    <section><h2>Every bet <span class="muted" id="histCount" style="text-transform:none;letter-spacing:0;font-weight:400"></span></h2>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px"><span id="histFilter" style="display:flex;gap:6px;flex-wrap:wrap"></span><button id="histCsv" style="margin-left:auto">Download CSV</button></div>
+      <div class="scroll" id="histTable"></div></section>
   </main>
 </div>
 <script>
@@ -251,6 +266,72 @@ async function loadLive() {
   renderLive(d);
 }
 
+let hist = null, histFilter = "All", histTimer = null;
+const OUT_LABEL = { WON: "Won", LOST: "Lost", SOLD: "Sold early", TIE: "Tie", VOID: "Void", OPEN: "Open", PENDING: "Pending", NOT_FILLED: "Not filled" };
+const outTag = (r) => { const o = r.outcome === "SOLD" ? (r.pnl > 0 ? "WON" : r.pnl < 0 ? "LOST" : "TIE") : r.outcome;
+  return '<span class="out ' + o + '">' + OUT_LABEL[r.outcome] + (r.outcome === "SOLD" ? (r.pnl > 0 ? " · won" : r.pnl < 0 ? " · lost" : "") : "") + "</span>"; };
+const FILTERS = { All: (r) => r.outcome !== "NOT_FILLED", Won: (r) => r.pnl > 0, Lost: (r) => r.pnl < 0, Open: (r) => r.outcome === "OPEN", "Sold early": (r) => r.outcome === "SOLD",
+  "In-play": (r) => r.mode === "inplay" && r.outcome !== "NOT_FILLED", "Not filled": (r) => r.outcome === "NOT_FILLED" };
+async function loadHistory() {
+  const res = await fetch("/history", { headers: { Authorization: "Bearer " + token }, cache: "no-store" });
+  if (res.status === 401) { showLogin(true); return; }
+  hist = await res.json();
+  if (hist.error) throw new Error(hist.error);
+  renderHistory();
+}
+function breakdown(obj) {
+  return table([["", (r) => esc(r.k)], ["Bets", (r) => r.bets], ["Won", (r) => r.won], ["Lost", (r) => r.lost], ["Open", (r) => r.open],
+    ["Win rate", (r) => r.winRate === null ? "–" : pct(r.winRate)], ["Staked", (r) => money(r.staked)], ["P/L", (r) => signed(r.pnl)], ["ROI", (r) => r.roi === null ? "–" : pct(r.roi)]],
+    Object.entries(obj || {}).map(([k, v]) => ({ k: k === "inplay" ? "In-play" : k === "pregame" ? "Pregame" : k, ...v })), "No bets yet.");
+}
+function renderHistory() {
+  const s = hist.summary || {};
+  const tiles = [
+    ["Total P/L", signed(s.pnl), s.settled + " closed · " + s.open + " open"],
+    ["Bets placed", String(s.bets || 0), money(s.staked) + " staked"],
+    ["Won / lost", (s.won || 0) + " / " + (s.lost || 0), (s.tie ? s.tie + " tie · " : "") + (s.void ? s.void + " void · " : "") + (s.sold || 0) + " sold early"],
+    ["Win rate", s.winRate === null || s.winRate === undefined ? "–" : pct(s.winRate), "ROI " + (s.roi === null || s.roi === undefined ? "–" : pct(s.roi))],
+    ["Best / worst bet", signed(s.bestWin) + " / " + signed(s.worstLoss), "streaks: " + (s.longestWinStreak || 0) + " W · " + (s.longestLossStreak || 0) + " L"],
+    ["Max drawdown", money(s.maxDrawdown), (s.notFilled || 0) + " orders not filled"]
+  ];
+  $("histTiles").innerHTML = tiles.map((t) => '<div class="tile"><div class="k">' + t[0] + '</div><div class="v">' + t[1] + '</div><div class="s">' + esc(t[2]) + "</div></div>").join("");
+  $("histSport").innerHTML = breakdown(hist.bySport);
+  $("histMode").innerHTML = breakdown(hist.byMode);
+  $("histFilter").innerHTML = Object.keys(FILTERS).map((f) => '<button data-f="' + esc(f) + '"' + (f === histFilter ? ' class="primary"' : "") + ">" + esc(f) + " " + hist.rows.filter(FILTERS[f]).length + "</button>").join("");
+  for (const b of $("histFilter").querySelectorAll("button")) b.onclick = () => { histFilter = b.dataset.f; renderHistory(); };
+  const rows = hist.rows.filter(FILTERS[histFilter]);
+  $("histCount").textContent = "· " + hist.mode.toLowerCase() + " · newest first";
+  $("histTable").innerHTML = table([
+    ["Placed", (r) => when(r.placed)], ["Sport", (r) => esc(r.sport) + (r.mode === "inplay" ? ' <span class="badge">in-play</span>' : "")], ["Game", (r) => esc(r.game), "wrap"],
+    ["Bet", (r) => esc(r.bet)], ["Contracts", (r) => r.contracts], ["Price", (r) => cents(r.price)], ["Cost", (r) => money(r.cost)],
+    ["Fair · edge", (r) => pct(r.fairP) + ' <span class="muted">+' + (Number(r.edge || 0) * 100).toFixed(1) + "¢</span>"],
+    ["Exit", (r) => r.exit ? cents(r.exit.price) + ' <span class="muted">' + esc(r.exit.reason || "") + "</span>" : "–"],
+    ["Result", (r) => outTag(r) + (r.marketResult && r.outcome !== "VOID" ? ' <span class="muted">(' + esc(r.marketResult) + ")</span>" : "")],
+    ["P/L", (r) => r.pnl === null ? "–" : signed(r.pnl) + (r.holdPnl !== null ? '<br><span class="muted">holding: ' + money(r.holdPnl) + "</span>" : "")],
+    ["Running P/L", (r) => r.cumulative === null ? "–" : signed(r.cumulative)],
+    ["Note", (r) => '<span class="muted">' + esc((r.note || "").slice(0, 70)) + "</span>", "wrap"]
+  ], rows, "No bets in this filter yet.");
+}
+function csv() {
+  const cols = ["placed", "settled", "sport", "mode", "game", "ticker", "bet", "contracts", "price", "cost", "fairP", "edge", "exitPrice", "exitReason", "outcome", "marketResult", "pnl", "holdPnl", "cumulative", "note"];
+  const q = (v) => { v = v === null || v === undefined ? "" : String(v); return /[",\\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
+  const lines = [cols.join(",")].concat(hist.rows.map((r) => cols.map((c) => q(c === "exitPrice" ? r.exit?.price : c === "exitReason" ? r.exit?.reason : r[c])).join(",")));
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([lines.join("\\n")], { type: "text/csv" }));
+  a.download = "kalshi-sports-bets-" + hist.mode.toLowerCase() + "-" + new Date().toISOString().slice(0, 10) + ".csv";
+  a.click();
+}
+function showTab(name) {
+  localStorage.setItem("ksb_tab", name);
+  $("tabOverview").hidden = name !== "overview"; $("tabHistory").hidden = name !== "history";
+  $("tabBtnOverview").className = name === "overview" ? "on" : ""; $("tabBtnHistory").className = name === "history" ? "on" : "";
+  if (histTimer) clearInterval(histTimer);
+  if (name === "history") { loadHistory().catch((e) => { $("histTable").innerHTML = '<p class="neg">' + esc(e.message) + "</p>"; }); histTimer = setInterval(() => loadHistory().catch(() => {}), 60000); }
+}
+$("tabBtnOverview").addEventListener("click", () => showTab("overview"));
+$("tabBtnHistory").addEventListener("click", () => showTab("history"));
+$("histCsv").addEventListener("click", () => hist && csv());
+
 function showLogin(failed) {
   $("app").hidden = true; $("login").hidden = false; $("loginErr").hidden = !failed;
   if (timer) clearInterval(timer);
@@ -258,12 +339,13 @@ function showLogin(failed) {
 }
 $("loginForm").addEventListener("submit", (e) => { e.preventDefault(); token = $("token").value.trim(); localStorage.setItem("ksb_token", token); start(); });
 $("logout").addEventListener("click", () => { localStorage.removeItem("ksb_token"); token = ""; showLogin(false); });
-$("refresh").addEventListener("click", () => load().catch((e) => alert(e.message)));
+$("refresh").addEventListener("click", () => { load().catch((e) => alert(e.message)); if (!$("tabHistory").hidden) loadHistory().catch(() => {}); });
 function start() {
   load().catch((e) => { $("alerts").innerHTML = '<div class="alert">' + esc(e.message) + "</div>"; });
   if (timer) clearInterval(timer); timer = setInterval(() => load().catch(() => {}), 30000);
   liveTicks = 0; loadLive().catch((e) => { $("live").innerHTML = '<p class="neg">' + esc(e.message) + "</p>"; });
   if (liveTimer) clearInterval(liveTimer); liveTimer = setInterval(() => { if (!document.hidden) loadLive().catch(() => {}); }, 10000);
+  showTab(localStorage.getItem("ksb_tab") || "overview");
 }
 if (token) start(); else showLogin(false);
 </script>

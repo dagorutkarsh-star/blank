@@ -88,7 +88,7 @@ export async function executeSignal(env, config, signal, now = Date.now()) {
 
     const market = await publicMarket(signal.ticker);
     if (!["active", "open"].includes(market?.status)) throw new Error(`MARKET_NOT_ACTIVE:${market?.status || "unknown"}`);
-    if (Date.parse(market.close_time) <= Date.now() + config.minSecondsToClose * 1e3) throw new Error("MARKET_TOO_CLOSE_TO_EXPIRATION");
+    if (Date.parse(market.close_time) <= now + config.minSecondsToClose * 1e3) throw new Error("MARKET_TOO_CLOSE_TO_EXPIRATION");
     const quote = await bookQuote(signal.ticker);
     const liveAsk = claim.outcome === "yes" ? quote.yesAsk : quote.noAsk;
     if (!(liveAsk > 0 && liveAsk < 1)) throw new Error("INVALID_LIVE_ASK");

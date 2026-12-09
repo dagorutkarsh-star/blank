@@ -13,8 +13,15 @@ export function devig(outcomes) {
   return Object.fromEntries(implied.map((o) => [o.name, o.q / total]));
 }
 
+const isDraw = (name) => /^(draw|tie)$/i.test(String(name).trim());
+// true when the Kalshi game has a draw/tie market (cricket Tests, soccer); NFL/NBA/NHL markets settle on the final
+// result incl. overtime, so only two-way lines may price them
+export const hasDrawMarket = (outcomeNames) => outcomeNames.some(isDraw);
+
 // game: one Odds API event. Returns { probs: {name: p}, dispersion: {name: sd}, books, sharpBooks, newestUpdate }
-export function consensus(game, config, now = Date.now()) {
+// draw: true = use only three-way lines (with a Draw), false = only two-way lines, undefined = whichever kind most books quote.
+// Some books quote hockey as a regulation-time three-way line; mixing it into a two-way market misprices every side.
+export function consensus(game, config, now = Date.now(), { draw } = {}) {
   const rows = [];
   for (const book of game.bookmakers || []) {
     const market = (book.markets || []).find((m) => m.key === "h2h");
@@ -25,9 +32,17 @@ export function consensus(game, config, now = Date.now()) {
     if (!probs) continue;
     rows.push({ key: book.key, probs, updated, weight: config.sharpBooks.includes(book.key) ? config.sharpWeight : 1 });
   }
-  if (!rows.length) return null;
-  const names = Object.keys(rows[0].probs);
-  const usable = rows.filter((r) => Object.keys(r.probs).length === names.length && names.every((n) => n in r.probs));
+  // group the books by the exact outcome set they quote, then keep one group
+  const groups = new Map();
+  for (const r of rows) {
+    const key = Object.keys(r.probs).sort().join("|");
+    if (draw === true && !Object.keys(r.probs).some(isDraw)) continue;
+    if (draw === false && Object.keys(r.probs).some(isDraw)) continue;
+    (groups.get(key) || groups.set(key, []).get(key)).push(r);
+  }
+  if (!groups.size) return null;
+  const usable = [...groups.values()].sort((a, b) => b.reduce((x, r) => x + r.weight, 0) - a.reduce((x, r) => x + r.weight, 0))[0];
+  const names = Object.keys(usable[0].probs);
   const weightSum = usable.reduce((a, r) => a + r.weight, 0);
   const probs = {}, dispersion = {};
   for (const name of names) {

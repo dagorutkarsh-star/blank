@@ -2,7 +2,7 @@
 //   p >= min probability, ask <= price cap, edge after fee >= min edge, (p - ask) <= max disagreement; best edge wins.
 // BTC's volatility-spike filter becomes a sportsbook-dispersion filter, and its :10-:49 window becomes a pregame window.
 import { feePerContract } from "./util.js";
-import { consensus } from "./odds.js";
+import { consensus, hasDrawMarket } from "./odds.js";
 import { eventSides, marketCode } from "./inplay.js";
 
 export function emptyRejections() {
@@ -34,7 +34,7 @@ export function pickTradeForEvent(matchedEvent, quotes, config, now = Date.now()
     rejected.outsideWindow += 1;
     return { best: null, rejected, fair: null };
   }
-  const fair = consensus(game, config, now);
+  const fair = consensus(game, config, now, { draw: hasDrawMarket(markets.map((x) => x.outcomeName)) });
   if (!fair || fair.books < config.minBooks) {
     rejected.fewBooks += 1;
     return { best: null, rejected, fair };

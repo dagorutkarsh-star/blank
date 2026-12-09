@@ -194,3 +194,23 @@ test("credit budget spreads what is left until the reset and funds sports in pri
   assert.equal(rich.affordableSports(4), 4);
   assert.equal(rich.refreshSeconds(4), 1800, "plenty of credits: configured 30-min refresh");
 });
+
+test("hockey: regulation-time three-way lines are kept out of a two-way (incl. OT) market", async () => {
+  const { consensus } = await import("../src/odds.js");
+  const cfg = { oddsMaxAgeSeconds: 3600, sharpBooks: ["pinnacle"], sharpWeight: 3 };
+  const now = Date.parse("2026-12-09T18:00:00Z"), up = new Date(now - 6e4).toISOString();
+  const book = (key, outcomes) => ({ key, last_update: up, markets: [{ key: "h2h", last_update: up, outcomes }] });
+  const game = { bookmakers: [
+    book("eurobook", [{ name: "New Jersey Devils", price: 1.85 }, { name: "Detroit Red Wings", price: 3.6 }, { name: "Draw", price: 4.4 }]), // listed first
+    book("pinnacle", [{ name: "New Jersey Devils", price: 1.55 }, { name: "Detroit Red Wings", price: 2.55 }]),
+    book("fanduel", [{ name: "New Jersey Devils", price: 1.53 }, { name: "Detroit Red Wings", price: 2.6 }])
+  ] };
+  const two = consensus(game, cfg, now, { draw: false });
+  assert.equal(two.books, 2);
+  assert.ok(Math.abs(two.probs["New Jersey Devils"] + two.probs["Detroit Red Wings"] - 1) < 1e-9);
+  assert.ok(two.probs["New Jersey Devils"] > 0.6);
+  const three = consensus(game, cfg, now, { draw: true });
+  assert.equal(three.books, 1);
+  assert.ok("Draw" in three.probs);
+  assert.equal(consensus(game, cfg, now).books, 2, "default: the kind most (sharp-weighted) books quote");
+});

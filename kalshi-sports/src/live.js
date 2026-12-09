@@ -4,7 +4,7 @@
 import { ORDERS } from "./db.js";
 import { eventMilestone, kalshiRequest, milestoneLive, seriesMarkets } from "./kalshi.js";
 import { estimatedStart, eventDateUtc, matchEvents, marketLabel } from "./match.js";
-import { consensus, oddsForSport } from "./odds.js";
+import { consensus, hasDrawMarket, oddsForSport } from "./odds.js";
 import { clean, feePerContract } from "./util.js";
 
 const num = (v) => (v === undefined || v === null || v === "" ? null : Number(v));
@@ -59,7 +59,7 @@ export async function liveMarkets(env, config, metaCache, now = Date.now()) {
         const match = matchByEvent[event];
         let fair = null, oddsAgeMin = null;
         if (match) {
-          const c = consensus(match.game, { ...config, oddsMaxAgeSeconds: 7 * 86400 }, now);
+          const c = consensus(match.game, { ...config, oddsMaxAgeSeconds: 7 * 86400 }, now, { draw: hasDrawMarket(match.markets.map((x) => x.outcomeName)) });
           if (c) {
             fair = {};
             for (const { market, outcomeName } of match.markets) fair[market.ticker] = c.probs[outcomeName];

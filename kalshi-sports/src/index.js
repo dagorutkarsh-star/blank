@@ -4,7 +4,7 @@ import { ORDERS, ensureSchema, loadState, saveState, updateOrder } from "./db.js
 import { eventPositions, executeSignal, processResting } from "./execute.js";
 import { bookQuote, eventMilestone, publicMarket, seriesFees, seriesMarkets } from "./kalshi.js";
 import { estimatedStart, matchEvents } from "./match.js";
-import { consensus, creditBudget, oddsForSport } from "./odds.js";
+import { consensus, creditBudget, hasDrawMarket, oddsForSport } from "./odds.js";
 import { ensureInplaySchema, inplayScan, marketCode, recordPregame, runInplayLab } from "./inplay.js";
 import { lossGuard, notify, settleOrders, sizeNextTrade } from "./settle.js";
 import { exitLabReport, monitorPositions, runExitLab } from "./exits.js";
@@ -12,6 +12,7 @@ import { emptyRejections, eventsInWindow, pickTrades } from "./strategy.js";
 import { clean, iso } from "./util.js";
 import { dashboardHtml } from "./dashboard.js";
 import { liveAccount, liveMarkets } from "./live.js";
+import { historyReport } from "./history.js";
 
 const MAX_BOOKS_PER_RUN = 40; // order-book fetches per minute, across sports
 
@@ -83,7 +84,7 @@ export async function scan(env, config, now = Date.now()) {
       }
       // keep the pregame line by Kalshi market code: the in-play model's anchor, and the code -> team name map for exits
       for (const e of inWindow) {
-        const c = consensus(e.game, sportConfig, now);
+        const c = consensus(e.game, sportConfig, now, { draw: hasDrawMarket(e.markets.map((x) => x.outcomeName)) });
         const names = {}, odds = {};
         for (const { market, outcomeName } of e.markets) {
           const code = marketCode(e.event, market.ticker);
@@ -263,7 +264,7 @@ export default {
         "Content-Security-Policy": "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'",
         "Referrer-Policy": "no-referrer" } });
     }
-    if (url.pathname === "/api") return json({ service: "kalshi-sports-auto", endpoints: ["GET /status", "GET /scan", "GET /exits", "GET /inplay", "GET /live", "POST /run"], auth: "Authorization: Bearer <ADMIN_TOKEN>" });
+    if (url.pathname === "/api") return json({ service: "kalshi-sports-auto", endpoints: ["GET /status", "GET /scan", "GET /exits", "GET /inplay", "GET /history", "GET /live", "POST /run"], auth: "Authorization: Bearer <ADMIN_TOKEN>" });
     if (!(await authorized(request, env))) return json({ error: "UNAUTHORIZED" }, 401);
     try {
       if (url.pathname === "/status" && request.method === "GET") return json(await statusReport(env));
@@ -290,6 +291,7 @@ export default {
         const q = (url.searchParams.get("q") || "").toLowerCase();
         return json(Array.isArray(list) ? list.filter((s) => !q || `${s.key} ${s.title} ${s.group}`.toLowerCase().includes(q)) : list);
       }
+      if (url.pathname === "/history" && request.method === "GET") { await ensureSchema(env); return json(await historyReport(env, configFromEnv(env))); }
       if (url.pathname === "/inplay" && request.method === "GET") {
         // read-only: how the score model prices the games on right now (no orders)
         await ensureSchema(env);

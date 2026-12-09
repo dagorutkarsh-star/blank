@@ -11,7 +11,7 @@
 import { ORDERS, loadState, saveState, updateOrder } from "./db.js";
 import { bookQuote, heldPosition, milestoneLive, sellHolding } from "./kalshi.js";
 import { ensureInplaySchema, loadPregame } from "./inplay.js";
-import { consensus, oddsForSport } from "./odds.js";
+import { consensus, hasDrawMarket, oddsForSport } from "./odds.js";
 import { clean, feePerContract, iso } from "./util.js";
 
 // ---------- rules ----------
@@ -242,12 +242,14 @@ async function fairForPosition(env, config, row, cache, now = Date.now()) {
   try {
     cache[row.sport_key] ||= (await oddsForSport(env, config, row.sport_key, now, { cacheOnly: true })).games; // never spends credits
     const game = cache[row.sport_key].find((g) => g.id === row.odds_game_id);
-    const fair = game && consensus(game, config, now);
-    if (!fair) return NaN;
+    if (!game) return NaN;
     // backs holds Kalshi market codes; the pregame record maps them to sportsbook names (older rows hold the names)
     const key = `pre:${row.event_ticker}`;
     if (!(key in cache)) cache[key] = await loadPregame(env, row.event_ticker);
     const names = cache[key]?.names || {};
+    // price it the way it was bought: two-way lines unless the Kalshi game has a draw market
+    const fair = consensus(game, config, now, { draw: hasDrawMarket(Object.values(names)) });
+    if (!fair) return NaN;
     return row.backs.split("|").reduce((a, code) => a + (fair.probs[names[code] ?? code] ?? NaN), 0);
   } catch {
     return NaN;
