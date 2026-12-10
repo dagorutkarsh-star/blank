@@ -154,3 +154,10 @@ Suggested path: run in paper mode for at least a few hundred settled trades, the
 ```bash
 npm test     # Node 22+, no dependencies; includes a full paper run against mocked Kalshi + Odds APIs
 ```
+
+## Closing-line value, recency weighting, Kelly sizing, backtest
+
+- **Closing-line value (CLV)**: every bet is compared with the market after it was placed. This includes our side's mid price about 5 minutes later. For pregame bets, it also includes the last mid before the start. Both are shown in cents vs our fill on the *Bet history* tab: per bet, by sport and mode, plus a verdict. Older marks without a stored ask use the bid, which understates CLV by about half the spread. `/marks?id=<capture_id>` shows the raw marks for one bet.
+- **Recency weighting**: the exit lab decays older trades, with a half-life of `SPORTS_LAB_HALF_LIFE_TRADES` (default 150). The in-play lab weights each minute by age, with a half-life of `SPORTS_INPLAY_LAB_HALF_LIFE_DAYS` (default 30). Minimum-sample gates still use the raw counts.
+- **¼ Kelly sizing** (`SPORTS_KELLY=auto|on|off`, default auto): stake = 0.25 × (p − c)/(1 − c) × `SPORTS_KELLY_BANKROLL_DOLLARS` (default $1000), where c = ask + fee. The stake is capped at the per-bet limit ($50 pregame, $25 in-play), with a minimum of $5. In `auto` mode it switches on only once CLV over at least `SPORTS_KELLY_MIN_CLV_BETS` (50) bets has a positive worst case (mean − 1.5 SE). The CLV summary is refreshed every 30 minutes.
+- **Backtest**: `node scripts/backtest.mjs --games 500 [--delay 60]` replays the in-play strategy on settled Kalshi NBA, NHL and NFL games. It uses Kalshi minute candles for prices and ESPN play-by-play for score and clock. Fills are assumed at the candle's ask. Pregame bets can't be replayed, because the free Odds API plan has no historical odds.

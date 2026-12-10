@@ -413,7 +413,7 @@ export async function runInplayLab(env, config, publicMarket, now = Date.now(), 
     } catch {}
   }
   // 2. score every sport type
-  const { results: rows = [] } = await env.DB.prepare(`SELECT event_ticker,type,model_p,mid,lead,tau,prior,result FROM sports_inplay_obs
+  const { results: rows = [] } = await env.DB.prepare(`SELECT event_ticker,ts,type,model_p,mid,lead,tau,prior,result FROM sports_inplay_obs
     WHERE result IS NOT NULL AND result >= 0 AND model_p IS NOT NULL AND mid IS NOT NULL`).all();
   const types = {};
   for (const type of Object.keys(SPORT_MODELS)) {
@@ -421,6 +421,11 @@ export async function runInplayLab(env, config, publicMarket, now = Date.now(), 
     const gamesN = new Set(obs.map((r) => r.event_ticker)).size;
     const t = { obs: obs.length, games: gamesN, scale: 1, modelBrier: null, marketBrier: null, beatsMarket: false };
     if (obs.length) {
+      // recency: each minute's weight halves every inplayLabHalfLifeDays, so the fit follows recent games
+      const halfMs = config.inplayLabHalfLifeDays * 864e5;
+      const wt = (r) => { const age = now - Date.parse(r.ts); return Number.isFinite(age) ? Math.pow(0.5, Math.max(age, 0) / halfMs) : 1; };
+      for (const r of obs) r.w = wt(r);
+      const W = obs.reduce((a, r) => a + r.w, 0) || 1;
       let scale = 1;
       if (SPORT_MODELS[type].kind !== "provider" && gamesN >= config.inplayLabMinGames && obs.length >= config.inplayLabMinObs) {
         let bestLoss = Infinity;
@@ -428,7 +433,7 @@ export async function runInplayLab(env, config, publicMarket, now = Date.now(), 
           let loss = 0, n = 0;
           for (const r of obs) {
             if (r.lead === null || r.tau === null || r.prior === null) continue;
-            loss += logLoss(modelForObs(type, Number(r.lead), Number(r.prior), Number(r.tau), s), Number(r.result)); n += 1;
+            loss += r.w * logLoss(modelForObs(type, Number(r.lead), Number(r.prior), Number(r.tau), s), Number(r.result)); n += r.w;
           }
           if (n && loss / n < bestLoss) { bestLoss = loss / n; scale = s; }
         }
@@ -436,8 +441,9 @@ export async function runInplayLab(env, config, publicMarket, now = Date.now(), 
       const modelP = (r) => (scale === 1 || r.lead === null || r.tau === null || r.prior === null ? Number(r.model_p)
         : modelForObs(type, Number(r.lead), Number(r.prior), Number(r.tau), scale));
       t.scale = scale;
-      t.modelBrier = Math.round(obs.reduce((a, r) => a + brier(modelP(r), Number(r.result)), 0) / obs.length * 1e4) / 1e4;
-      t.marketBrier = Math.round(obs.reduce((a, r) => a + brier(Number(r.mid), Number(r.result)), 0) / obs.length * 1e4) / 1e4;
+      t.modelBrier = Math.round(obs.reduce((a, r) => a + r.w * brier(modelP(r), Number(r.result)), 0) / W * 1e4) / 1e4;
+      t.marketBrier = Math.round(obs.reduce((a, r) => a + r.w * brier(Number(r.mid), Number(r.result)), 0) / W * 1e4) / 1e4;
+      t.weighted = { halfLifeDays: config.inplayLabHalfLifeDays, effectiveObs: Math.round(W) };
       // proven only with enough games, and a model that scores better than Kalshi's own price on the same minutes
       t.beatsMarket = gamesN >= config.inplayLabMinGames && obs.length >= config.inplayLabMinObs && t.modelBrier < t.marketBrier;
     }

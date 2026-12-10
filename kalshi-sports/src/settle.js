@@ -30,7 +30,25 @@ export function nextLadderStep(ladder, last) {
   return { step: step + 1, reason: `previous trade (${ladder[step]}) lost: up to ${ladder[step + 1]}` };
 }
 
+// Quarter-Kelly stake for a binary contract bought at `ask` (+fee) that pays $1 with probability p.
+// f* = (p - c) / (1 - c) with c = all-in cost. Returns dollars (0 = no edge), capped at `cap`.
+export function kellyDollars(p, ask, { fraction = 0.25, bankroll = 1000, cap = 50, feeRate = 0.07 } = {}) {
+  if (!(p > 0 && p < 1 && ask > 0 && ask < 1)) return 0;
+  const c = ask + feePerContract(ask, 1, feeRate);
+  if (c >= 1 || p <= c) return 0;
+  const f = (p - c) / (1 - c);
+  return Math.min(cap, fraction * f * bankroll);
+}
+
 export async function sizeNextTrade(env, config, signal) {
+  if (!config.ladder.length && config.kellyActive && signal?.ask > 0 && signal?.probability > 0) {
+    const unit = signal.ask + feePerContract(signal.ask, 1, config.feeRate);
+    const cap = Math.min(config.betDollars, config.maxBetDollars);
+    const dollars = kellyDollars(signal.probability, signal.ask, { fraction: config.kellyFraction, bankroll: config.kellyBankrollDollars, cap, feeRate: config.feeRate });
+    const stake = Math.max(config.kellyMinDollars, dollars);
+    return { contracts: Math.max(1, Math.floor(Math.min(stake, cap) / unit + 1e-9)), step: null,
+      reason: `¼ Kelly: $${stake.toFixed(2)} (${(config.kellyFraction * 100).toFixed(0)}% of full Kelly on $${config.kellyBankrollDollars}, cap $${cap})` };
+  }
   if (!config.ladder.length) {
     if (config.betDollars > 0 && signal?.ask > 0) {
       const unit = signal.ask + feePerContract(signal.ask, 1, config.feeRate);

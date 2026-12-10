@@ -13,6 +13,7 @@ import { clean, iso } from "./util.js";
 import { dashboardHtml } from "./dashboard.js";
 import { liveAccount, liveMarkets } from "./live.js";
 import { historyReport } from "./history.js";
+import { CLV_STATE_KEY } from "./clv.js";
 import { cricketCompetition, isCricket } from "./cricket.js";
 
 const MAX_BOOKS_PER_RUN = 40; // order-book fetches per minute, across sports
@@ -149,6 +150,9 @@ export async function runAutoTrading(env, now = Date.now()) {
     await saveState(env, "last_evaluation", halted);
     return { status: "HALTED", ...guard, resting, exits };
   }
+  // quarter-Kelly sizing only once closing-line value says we beat the market (summary refreshed every 30 min)
+  const clvState = config.kellyMode === "auto" ? await loadState(env, CLV_STATE_KEY) : null;
+  config.kellyActive = config.kellyMode === "on" || (config.kellyMode === "auto" && Boolean(clvState?.beating));
   const { signals, rejected, sports, listings } = await scan(env, config, now);
   const orders = [];
   let attempted = 0;
@@ -242,6 +246,8 @@ async function statusReport(env) {
     exits: await exitLabReport(env, config),
     inplay: { enabled: config.inplayEnabled, betDollars: Math.min(config.inplayBetDollars, config.maxBetDollars), minEdge: config.inplayMinEdge,
       labMinGames: config.inplayLabMinGames, labMinObs: config.inplayLabMinObs, lab: await loadState(env, "inplay_lab") },
+    sizing: { kellyMode: config.kellyMode, fraction: config.kellyFraction, bankroll: config.kellyBankrollDollars, minClvBets: config.kellyMinClvBets,
+      clv: await loadState(env, CLV_STATE_KEY) },
     recent
   };
 }
@@ -297,6 +303,14 @@ export default {
         return json(Array.isArray(list) ? list.filter((s) => !q || `${s.key} ${s.title} ${s.group}`.toLowerCase().includes(q)) : list);
       }
       if (url.pathname === "/history" && request.method === "GET") { await ensureSchema(env); return json(await historyReport(env, configFromEnv(env))); }
+      if (url.pathname === "/marks" && request.method === "GET") {
+        // read-only: an order's timeline and its per-minute marks (for checking closing-line value)
+        await ensureSchema(env);
+        const id = url.searchParams.get("id") || "";
+        const order = await env.DB.prepare(`SELECT capture_id,status,entry_mode,created_at,submitted_at,updated_at,start_time,average_fill_price_dollars,outcome_side FROM ${ORDERS} WHERE capture_id=?`).bind(id).first().catch((e) => ({ error: e.message }));
+        const { results: marks = [] } = await env.DB.prepare(`SELECT ts,bid,ask,game_status FROM sports_marks WHERE capture_id=? ORDER BY ts ASC LIMIT 400`).bind(id).all().catch(() => ({ results: [] }));
+        return json({ order, marks: marks.length, first: marks.slice(0, 5), last: marks.slice(-3) });
+      }
       if (url.pathname === "/inplay" && request.method === "GET") {
         // read-only: how the score model prices the games on right now (no orders)
         await ensureSchema(env);
@@ -320,6 +334,9 @@ export default {
       let lab = null;
       try { lab = await runExitLab(env, configFromEnv(env)); } catch (error) { lab = { error: clean(error.message) }; }
       try { await runInplayLab(env, configFromEnv(env), publicMarket, now); } catch (error) { lab = { ...lab, inplayError: clean(error.message) }; }
+      if (Math.floor(now / 6e4) % 30 === 0) {
+        try { const h = await historyReport(env, configFromEnv(env)); await saveState(env, CLV_STATE_KEY, { at: iso(now), ...h.clv, bySport: undefined }); } catch {}
+      }
       console.log(JSON.stringify({ at: iso(now), status: summary.status, result: summary.result, orders: summary.orders, exits: summary.exits, settled, lab }));
     })());
   }

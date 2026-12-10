@@ -1,6 +1,7 @@
 // Betting history: every order the bot placed in the current mode (paper or live), with how each bet ended
 // (won / lost / sold early / tie / void / open / not filled), its P/L and the running total, plus summaries.
 import { ORDERS } from "./db.js";
+import { clvByOrder, clvSummary } from "./clv.js";
 
 const r2 = (v) => (v === null || v === undefined || !Number.isFinite(Number(v)) ? null : Math.round(Number(v) * 100) / 100);
 const FILLED = new Set(["FILLED", "PARTIAL_FILL", "EXITED"]);
@@ -37,6 +38,7 @@ export async function historyReport(env, config) {
       outcome_side,entry_mode,contracts,fill_count,average_fill_price_dollars,average_fee_paid_dollars,max_loss_dollars,signal_probability,signal_edge,
       status,error,exit_contracts,exit_price_dollars,exit_reason,market_result,realized_pnl_dollars,hold_pnl_dollars,start_time
     FROM ${ORDERS} WHERE paper=? ORDER BY created_at ASC LIMIT 5000`).bind(config.paper ? 1 : 0).all();
+  const clv = await clvByOrder(env, results).catch(() => ({}));
   const total = blank(), bySport = {}, byMode = {};
   let running = 0, peak = 0, drawdown = 0, streak = 0, bestStreak = 0, worstStreak = 0;
   const rows = results.map((o) => {
@@ -53,7 +55,9 @@ export async function historyReport(env, config) {
       marketResult: o.market_result || null,
       pnl: ["OPEN", "NOT_FILLED", "PENDING"].includes(outcome) ? null : r2(o.realized_pnl_dollars),
       holdPnl: outcome === "SOLD" ? r2(o.hold_pnl_dollars) : null,
-      note: outcome === "NOT_FILLED" ? o.error || o.status : null, cumulative: null
+      note: outcome === "NOT_FILLED" ? o.error || o.status : null, cumulative: null,
+      clv5: clv[o.capture_id]?.clv5 ?? null, clvClose: clv[o.capture_id]?.clvClose ?? null,
+      clvSrc: clv[o.capture_id]?.clvCloseSrc || clv[o.capture_id]?.clv5Src || null
     };
     if (!["NOT_FILLED", "PENDING"].includes(outcome)) {
       add(total, outcome, row);
@@ -79,6 +83,8 @@ export async function historyReport(env, config) {
       longestWinStreak: bestStreak, longestLossStreak: -worstStreak },
     bySport: Object.fromEntries(Object.entries(bySport).map(([k, v]) => [k, finish(v)])),
     byMode: Object.fromEntries(Object.entries(byMode).map(([k, v]) => [k, finish(v)])),
+    kellyMinBets: config.kellyMinClvBets, kellyMode: config.kellyMode,
+    clv: clvSummary(rows.filter((r) => !["NOT_FILLED", "PENDING"].includes(r.outcome)), config),
     rows: rows.reverse() // newest first
   };
 }

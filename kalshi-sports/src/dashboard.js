@@ -82,6 +82,8 @@ export function dashboardHtml() {
       <section><h2>By sport</h2><div class="scroll" id="histSport"></div></section>
       <section><h2>Pregame vs in-play</h2><div class="scroll" id="histMode"></div></section>
     </div>
+    <section><h2>Are we beating the market? <span class="muted" style="text-transform:none;letter-spacing:0;font-weight:400">closing-line value: market mid later minus the price we paid</span></h2>
+      <div class="scroll" id="histClv"></div></section>
     <section><h2>Every bet <span class="muted" id="histCount" style="text-transform:none;letter-spacing:0;font-weight:400"></span></h2>
       <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px"><span id="histFilter" style="display:flex;gap:6px;flex-wrap:wrap"></span><button id="histCsv" style="margin-left:auto">Download CSV</button></div>
       <div class="scroll" id="histTable"></div></section>
@@ -296,7 +298,19 @@ function renderHistory() {
     ["Best / worst bet", signed(s.bestWin) + " / " + signed(s.worstLoss), "streaks: " + (s.longestWinStreak || 0) + " W · " + (s.longestLossStreak || 0) + " L"],
     ["Max drawdown", money(s.maxDrawdown), (s.notFilled || 0) + " orders not filled"]
   ];
+  const cv = hist.clv || {}, ov = cv.overall || {};
+  const c2 = (x) => x === null || x === undefined ? "–" : (x > 0 ? "+" : "") + Number(x).toFixed(1) + "¢";
+  tiles.push(["Closing-line value", '<span class="' + (ov.mean > 0 ? "pos" : ov.mean < 0 ? "neg" : "") + '">' + c2(ov.mean) + "</span>", (cv.verdict || "no data") + (ov.n ? " · " + pct(ov.positive) + " of bets positive" : "")]);
   $("histTiles").innerHTML = tiles.map((t) => '<div class="tile"><div class="k">' + t[0] + '</div><div class="v">' + t[1] + '</div><div class="s">' + esc(t[2]) + "</div></div>").join("");
+  const clvRow = (k, g) => ({ k, a: g.after5 || {}, c: g.close || {} });
+  const clvRows = [clvRow("All bets", cv)].concat(Object.entries(cv.byMode || {}).map(([k, g]) => clvRow(k === "inplay" ? "In-play" : "Pregame", g)), Object.entries(cv.bySport || {}).map(([k, g]) => clvRow(k, g)));
+  $("histClv").innerHTML = table([["", (r) => esc(r.k)], ["5 min later", (r) => c2(r.a.mean) + ' <span class="muted">n=' + (r.a.n || 0) + (r.a.n ? " · " + pct(r.a.positive) + " +" : "") + "</span>"],
+    ["Last price before start", (r) => c2(r.c.mean) + ' <span class="muted">n=' + (r.c.n || 0) + (r.c.n ? " · " + pct(r.c.positive) + " +" : "") + "</span>"],
+    ["Worst case (mean − 1.5 SE)", (r) => c2(r.a.lower)]], ov.n ? clvRows : [], "No closing-line data yet: it fills in as new bets are marked each minute.") +
+    '<p class="muted" style="margin-top:8px">Positive = the market moved our way after we bet. Bet size: ' +
+    (hist.kellyMode === "off" ? "flat (Kelly off)" : hist.kellyMode === "on" ? "¼ Kelly (forced on)" : cv.beating ? "¼ Kelly (switched on: CLV worst case is positive)" :
+      "flat until at least " + esc(String(hist.kellyMinBets || 50)) + " bets show a positive worst case (now " + esc(String(ov.n || 0)) + " bets)") +
+    ". Older bets without a stored ask use the bid, which understates CLV by about half the spread.</p>";
   $("histSport").innerHTML = breakdown(hist.bySport);
   $("histMode").innerHTML = breakdown(hist.byMode);
   $("histFilter").innerHTML = Object.keys(FILTERS).map((f) => '<button data-f="' + esc(f) + '"' + (f === histFilter ? ' class="primary"' : "") + ">" + esc(f) + " " + hist.rows.filter(FILTERS[f]).length + "</button>").join("");
@@ -307,6 +321,7 @@ function renderHistory() {
     ["Placed", (r) => when(r.placed)], ["Sport", (r) => esc(r.sport) + (r.mode === "inplay" ? ' <span class="badge">in-play</span>' : "")], ["Game", (r) => esc(r.game), "wrap"],
     ["Bet", (r) => esc(r.bet)], ["Contracts", (r) => r.contracts], ["Price", (r) => cents(r.price)], ["Cost", (r) => money(r.cost)],
     ["Fair · edge", (r) => pct(r.fairP) + ' <span class="muted">+' + (Number(r.edge || 0) * 100).toFixed(1) + "¢</span>"],
+    ["CLV 5m · close", (r) => '<span class="' + (r.clv5 > 0 ? "pos" : r.clv5 < 0 ? "neg" : "muted") + '">' + c2(r.clv5) + '</span> · <span class="' + (r.clvClose > 0 ? "pos" : r.clvClose < 0 ? "neg" : "muted") + '">' + c2(r.clvClose) + "</span>"],
     ["Exit", (r) => r.exit ? cents(r.exit.price) + ' <span class="muted">' + esc(r.exit.reason || "") + "</span>" : "–"],
     ["Result", (r) => outTag(r) + (r.marketResult && r.outcome !== "VOID" ? ' <span class="muted">(' + esc(r.marketResult) + ")</span>" : "")],
     ["P/L", (r) => r.pnl === null ? "–" : signed(r.pnl) + (r.holdPnl !== null ? '<br><span class="muted">holding: ' + money(r.holdPnl) + "</span>" : "")],
@@ -315,7 +330,7 @@ function renderHistory() {
   ], rows, "No bets in this filter yet.");
 }
 function csv() {
-  const cols = ["placed", "settled", "sport", "mode", "game", "ticker", "bet", "contracts", "price", "cost", "fairP", "edge", "exitPrice", "exitReason", "outcome", "marketResult", "pnl", "holdPnl", "cumulative", "note"];
+  const cols = ["placed", "settled", "sport", "mode", "game", "ticker", "bet", "contracts", "price", "cost", "fairP", "edge", "exitPrice", "exitReason", "outcome", "marketResult", "pnl", "holdPnl", "cumulative", "clv5", "clvClose", "note"];
   const q = (v) => { v = v === null || v === undefined ? "" : String(v); return /[",\\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
   const lines = [cols.join(",")].concat(hist.rows.map((r) => cols.map((c) => q(c === "exitPrice" ? r.exit?.price : c === "exitReason" ? r.exit?.reason : r[c])).join(",")));
   const a = document.createElement("a");

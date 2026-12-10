@@ -106,11 +106,24 @@ function blankLab() {
   return { candidates: c, baseline: { n: 0, sumPc: 0 }, trades: 0, sinceGen: 0, retired: [], activeStop: null, activeStopSince: null };
 }
 
-const stats = (c) => {
-  const mean = c.n ? c.sumDiff / c.n : 0;
-  const v = c.n > 1 ? Math.max((c.sumDiff2 - c.n * mean * mean) / (c.n - 1), 0) : Infinity;
-  return { mean, se: Math.sqrt(v / Math.max(c.n, 1)) };
+// Recency-weighted mean and standard error of a candidate's improvement. Each new trade decays the older weights
+// (half-life config.labHalfLifeTrades), so the lab follows how rules work now, not months ago. Gating still uses raw n.
+export const stats = (c) => {
+  if (!(c.w > 0)) {
+    const mean = c.n ? c.sumDiff / c.n : 0;
+    const v = c.n > 1 ? Math.max((c.sumDiff2 - c.n * mean * mean) / (c.n - 1), 0) : Infinity;
+    return { mean, se: Math.sqrt(v / Math.max(c.n, 1)) };
+  }
+  const mean = c.wDiff / c.w;
+  const neff = c.w2 > 0 ? (c.w * c.w) / c.w2 : c.n; // effective number of trades after down-weighting old ones
+  const v = neff > 1 ? Math.max(c.wDiff2 / c.w - mean * mean, 0) * (neff / (neff - 1)) : Infinity;
+  return { mean, se: Math.sqrt(v / Math.max(neff, 1)), neff };
 };
+export function addWeighted(c, diff, halfLife) {
+  if (c.w === undefined) { c.w = c.n; c.w2 = c.n; c.wDiff = c.sumDiff; c.wDiff2 = c.sumDiff2; } // labs saved before weighting
+  const d = Math.pow(0.5, 1 / Math.max(halfLife, 1));
+  c.w = c.w * d + 1; c.w2 = c.w2 * d * d + 1; c.wDiff = c.wDiff * d + diff; c.wDiff2 = c.wDiff2 * d + diff * diff;
+}
 
 // The stop with the best lower confidence bound on its improvement over "no stop"; null if none is convincingly better.
 export function learnedStop(lab, config) {
@@ -173,7 +186,7 @@ export async function ensureExitSchema(env) {
     PRIMARY KEY (capture_id, ts))`).run();
   const { results: cols = [] } = await env.DB.prepare(`PRAGMA table_info(sports_marks)`).all();
   const have = new Set(cols.map((c) => c.name));
-  for (const [name, type] of [["game_status", "TEXT"], ["period", "TEXT"], ["lead", "REAL"]]) {
+  for (const [name, type] of [["game_status", "TEXT"], ["period", "TEXT"], ["lead", "REAL"], ["ask", "REAL"]]) {
     if (!have.has(name)) await env.DB.prepare(`ALTER TABLE sports_marks ADD COLUMN ${name} ${type}`).run();
   }
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS ${EXIT_TRADES} (capture_id TEXT PRIMARY KEY, created_at TEXT, ticker TEXT, entry REAL,
@@ -215,6 +228,7 @@ export async function runExitLab(env, config, limit = 20) {
       const policy = STOP_KINDS.has(c.rule.kind) ? { take, stop: [c.rule] } : { take: [c.rule], stop: [] };
       const r = replay(policy, pts, entry, entryFee, payout, startMs);
       const diff = r.pc - (STOP_KINDS.has(c.rule.kind) ? base.pc : holdPc);
+      addWeighted(c, diff, config.labHalfLifeTrades);
       c.n += 1; c.sumPc += r.pc; c.sumDiff += diff; c.sumDiff2 += diff * diff;
       if (r.exitAt && r.reason === id) { c.exits += 1; if (holdPc < 0) c.savedLosses += 1; else c.cutWinners += 1; }
       outcomes[id] = Math.round(r.pc * 1e4) / 1e4;
@@ -317,9 +331,10 @@ export async function monitorPositions(env, config, now = Date.now()) {
       // Kalshi's game status wins over the clock (late starts, delays); fall back to the scheduled start
       const started = live?.status ? !["scheduled", "not_started", "pre", "created", "upcoming"].includes(live.status.toLowerCase()) : row.start_time ? now >= Date.parse(row.start_time) : true;
       const p = started ? NaN : await fairForPosition(env, config, row, cache, now);
-      await env.DB.prepare(`INSERT OR IGNORE INTO sports_marks (capture_id,ts,bid,bid_size,p,game_status,period,lead) VALUES (?,?,?,?,?,?,?,?)`)
+      const ask = outcome === "yes" ? quote.yesAsk : quote.noAsk; // with the bid: the mid price, for closing-line value
+      await env.DB.prepare(`INSERT OR IGNORE INTO sports_marks (capture_id,ts,bid,bid_size,p,game_status,period,lead,ask) VALUES (?,?,?,?,?,?,?,?,?)`)
         .bind(row.capture_id, ts, bid || null, bidSize || null, Number.isFinite(p) ? Math.round(p * 1e4) / 1e4 : null,
-          live?.status || null, live?.period || null, live?.lead ?? null).run();
+          live?.status || null, live?.period || null, live?.lead ?? null, ask > 0 && ask < 1 ? ask : null).run();
       const peak = Math.max(Number(row.peak_bid || 0), bid || 0);
       if (peak > Number(row.peak_bid || 0)) await updateOrder(env, row.capture_id, { peak_bid: peak });
       const held = Number(row.fill_count) - Number(row.exit_contracts || 0);

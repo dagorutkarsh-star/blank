@@ -113,6 +113,15 @@ export function configFromEnv(env) {
     inplayMaxGames: clamp(Math.floor(numberOr(env.SPORTS_INPLAY_MAX_GAMES, 12)), 1, 50), // live-feed calls per minute
     inplayLabMinGames: clamp(Math.floor(numberOr(env.SPORTS_INPLAY_LAB_MIN_GAMES, 20)), 1, 10000),
     inplayLabMinObs: clamp(Math.floor(numberOr(env.SPORTS_INPLAY_LAB_MIN_OBS, 600)), 2, 1e7),
+    // recency: newer results count more in both learning labs (half-life in trades / days)
+    labHalfLifeTrades: clamp(numberOr(env.SPORTS_LAB_HALF_LIFE_TRADES, 150), 5, 1e6),
+    inplayLabHalfLifeDays: clamp(numberOr(env.SPORTS_INPLAY_LAB_HALF_LIFE_DAYS, 30), 1, 3650),
+    // edge-based sizing: quarter Kelly, switched on ("auto") only once closing-line value shows we beat the market
+    kellyMode: ["auto", "on", "off"].includes(String(env.SPORTS_KELLY || "auto").toLowerCase()) ? String(env.SPORTS_KELLY || "auto").toLowerCase() : "auto",
+    kellyFraction: clamp(numberOr(env.SPORTS_KELLY_FRACTION, 0.25), 0.01, 1),
+    kellyBankrollDollars: clamp(numberOr(env.SPORTS_KELLY_BANKROLL_DOLLARS, 1000), 10, 1e7),
+    kellyMinDollars: clamp(numberOr(env.SPORTS_KELLY_MIN_DOLLARS, 5), 1, 1e6),
+    kellyMinClvBets: clamp(Math.floor(numberOr(env.SPORTS_KELLY_MIN_CLV_BETS, 50)), 10, 1e6),
 
     // --- execution ---
     makerFirst: String(env.SPORTS_MAKER_FIRST ?? "true").toLowerCase() !== "false",
