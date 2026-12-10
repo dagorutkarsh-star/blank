@@ -7,7 +7,7 @@ import { eventSides, marketCode } from "./inplay.js";
 
 export function emptyRejections() {
   return { outsideWindow: 0, fewBooks: 0, booksDisagree: 0, lowProbability: 0, noBook: 0, overPriceCap: 0, lowEdge: 0, bigDisagreement: 0,
-    eventMaxTrades: 0, eventCooldown: 0, eventLossCap: 0, conflictsWithPosition: 0 };
+    eventMaxTrades: 0, eventCooldown: 0, eventLossCap: 0, conflictsWithPosition: 0, smallCricket: 0 };
 }
 
 // The outcomes a bet wins on, as a stable key of Kalshi market codes (KXNFLGAME-26DEC07KCBUF-BUF -> "BUF").

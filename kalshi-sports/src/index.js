@@ -3,7 +3,7 @@ import { configFromEnv, liveOrdersAllowed } from "./config.js";
 import { ORDERS, ensureSchema, loadState, saveState, updateOrder } from "./db.js";
 import { eventPositions, executeSignal, processResting } from "./execute.js";
 import { bookQuote, eventMilestone, publicMarket, seriesFees, seriesMarkets } from "./kalshi.js";
-import { estimatedStart, matchEvents } from "./match.js";
+import { estimatedStart, marketLabel, matchEvents } from "./match.js";
 import { consensus, creditBudget, hasDrawMarket, oddsForSport } from "./odds.js";
 import { ensureInplaySchema, inplayScan, marketCode, recordPregame, runInplayLab } from "./inplay.js";
 import { lossGuard, notify, settleOrders, sizeNextTrade } from "./settle.js";
@@ -13,6 +13,7 @@ import { clean, iso } from "./util.js";
 import { dashboardHtml } from "./dashboard.js";
 import { liveAccount, liveMarkets } from "./live.js";
 import { historyReport } from "./history.js";
+import { cricketCompetition, isCricket } from "./cricket.js";
 
 const MAX_BOOKS_PER_RUN = 40; // order-book fetches per minute, across sports
 
@@ -72,7 +73,11 @@ export async function scan(env, config, now = Date.now()) {
       // fees from the series itself (sports: quadratic_with_maker_fees x multiplier); unknown structures are not traded
       if (!["quadratic", "quadratic_with_maker_fees"].includes(fees.feeType)) throw new Error(`UNSUPPORTED_FEE_TYPE:${fees.feeType}`);
       const sportConfig = { ...config, feeRate: config.feeRate * fees.multiplier };
-      const { matched, unmatched } = matchEvents(markets.filter((m) => ["active", "open"].includes(m.status)), games);
+      const { matched: allMatched, unmatched } = matchEvents(markets.filter((m) => ["active", "open"].includes(m.status)), games);
+      // cricket: international (full members) and big leagues only
+      const matched = isCricket(sport) ? allMatched.filter((e) => cricketCompetition(sport.series, e.markets.map((x) => marketLabel(x.market))).ok) : allMatched;
+      const smallCricket = allMatched.length - matched.length;
+      rejected.smallCricket = (rejected.smallCricket || 0) + smallCricket;
       // cross-check every in-window match against Kalshi's own start time for that game: a mismatch means a wrong match
       const inWindow = [];
       let startMismatch = 0;
@@ -104,7 +109,7 @@ export async function scan(env, config, now = Date.now()) {
       signals.push(...picked.signals.map((s) => ({ ...s, sport_key: sport.oddsKey, fee_rate: sportConfig.feeRate,
         milestone_id: milestoneOf[s.event_ticker]?.id || null, milestone_type: milestoneOf[s.event_ticker]?.type || null })));
       Object.assign(report, {
-        oddsFetchedAt: fetchedAt, oddsCached, gamesNearWindow: nearWindow, fees, startMismatch, games: games.length, kalshiEvents: matched.length + unmatched.length,
+        oddsFetchedAt: fetchedAt, oddsCached, gamesNearWindow: nearWindow, fees, startMismatch, smallCricket, games: games.length, kalshiEvents: matched.length + unmatched.length,
         matched: matched.length, inWindow: inWindow.length, qualified: picked.signals.length,
         unmatched: unmatched.slice(0, 5)
       });

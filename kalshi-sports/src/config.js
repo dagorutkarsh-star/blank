@@ -4,8 +4,8 @@ import { parseRules } from "./exits.js";
 export const LIVE_ACK = "I_UNDERSTAND_LIVE_KALSHI_ORDERS";
 
 const LABELS = { americanfootball_nfl: "NFL", basketball_nba: "NBA", icehockey_nhl: "NHL", americanfootball_ncaaf: "NCAAF", basketball_ncaab: "NCAAB",
-  baseball_mlb: "MLB", cricket_test_match: "Cricket Test", cricket_odi: "Cricket ODI", cricket_international_t20: "Cricket T20I", cricket_ipl: "IPL",
-  cricket_psl: "PSL", cricket_big_bash: "Big Bash" };
+  baseball_mlb: "MLB", cricket_test_match: "Cricket Test", cricket_odi: "Cricket ODI", cricket_international_t20: "Cricket T20", cricket_ipl: "IPL",
+  cricket_psl: "PSL", cricket_big_bash: "Big Bash", cricket_caribbean_premier_league: "CPL", cricket_the_hundred: "The Hundred" };
 
 export function parseSportsMap(value) {
   // "americanfootball_nfl:KXNFLGAME,cricket_odi:KXODIMATCH|KXWODIMATCH" -> [{ oddsKey, series, label }]

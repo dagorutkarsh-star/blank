@@ -236,3 +236,21 @@ test("take-profit learning: keeps the starting rule until enough trades, then re
   assert.deepEqual(r.decided, { value: "starting", gain: "retuned", lock: "dropped" });
   assert.deepEqual(r.rules, [{ kind: "value", x: 0.03 }, { kind: "gain", x: 0.95 }]);
 });
+
+test("cricket: only full-member internationals and big leagues are traded", async () => {
+  const { cricketCompetition } = await import("../src/cricket.js");
+  const ok = (series, labels) => cricketCompetition(series, labels);
+  assert.deepEqual(ok("KXODIMATCH", ["South Africa", "Bangladesh"]), { ok: true, competition: "International" });
+  assert.equal(ok("KXTESTMATCH", ["New Zealand", "Australia", "Draw/Tie"]).ok, true);
+  assert.equal(ok("KXT20MATCH", ["West Indies", "Ireland"]).competition, "International");
+  for (const labels of [["Uganda", "Jersey"], ["Kuwait", "Jersey"], ["Italy", "Canada"], ["South Africa A", "England Lions"], ["England", "CSA Invitation XI"],
+    ["Gambia", "Mali"], ["Auckland Aces", "Wellington Firebirds", "Draw/Tie"], ["Nairobi Lions", "Eldoret Tigers"], ["Nepal", "Namibia"]]) {
+    assert.equal(ok(labels.length === 3 ? "KXTESTMATCH" : "KXT20MATCH", labels).ok, false, labels.join(" v "));
+  }
+  assert.equal(ok("KXT20MATCH", ["Melbourne Renegades", "Perth Scorchers"]).competition, "BBL");
+  assert.equal(ok("KXT20MATCH", ["Desert Vipers", "Abu Dhabi Knight Riders"]).competition, "ILT20");
+  assert.equal(ok("KXT20MATCH", ["Mi Emirates", "Sharjah Warriorz"]).competition, "ILT20");
+  assert.equal(ok("KXT20MATCH", ["Melbourne Renegades", "Desert Vipers"]).ok, false, "teams from different leagues");
+  assert.equal(ok("KXIPLGAME", ["Mumbai Indians", "Chennai Super Kings"]).competition, "IPL");
+  assert.equal(ok("KXCPLMATCH", ["Barbados Royals", "Jamaica Kingsmen"]).competition, "CPL");
+});

@@ -13,6 +13,7 @@
 // Real-money in-play trades stay off until the lab shows the model beat the market's own price.
 import { eventMilestone, milestoneLive, seriesFees } from "./kalshi.js";
 import { eventPositions } from "./execute.js";
+import { cricketCompetition, isCricket } from "./cricket.js";
 import { estimatedStart, labelMatchesTeam, marketLabel } from "./match.js";
 import { clamp, clean, feePerContract, iso } from "./util.js";
 
@@ -223,7 +224,7 @@ export function kalshiLine(markets, eventTicker) {
 export function emptyInplayRejections() {
   return { notLive: 0, badFeed: 0, noPrior: 0, noModel: 0, overtime: 0, lateGame: 0, wideSpread: 0, overPriceCap: 0, lowProbability: 0,
     lowEdge: 0, tooBig: 0, unconfirmed: 0, marketMoving: 0, eventMaxTrades: 0, eventCooldown: 0, eventLossCap: 0, conflictsWithPosition: 0,
-    notProvenForLive: 0, inplayMaxTrades: 0, priceMovedAgainst: 0 };
+    notProvenForLive: 0, inplayMaxTrades: 0, priceMovedAgainst: 0, smallCricket: 0 };
 }
 
 // listings: [{ sport, markets }] (from scan). lab: loadState("inplay_lab").
@@ -253,9 +254,11 @@ export async function inplayScan(env, config, listings, lab, metaCache, now = Da
     if (line) await recordPregame(env, g.event, { start: new Date(g.start).toISOString(), kalshi: line }, now);
   }
   live.sort((a, b) => a.start - b.start);
-  const existingByEvent = await eventPositions(env, config.paper, live.slice(0, config.inplayMaxGames).map((g) => g.event));
+  const existingByEvent = await eventPositions(env, config.paper, live.filter((g) => !isCricket(g.sport) || cricketCompetition(g.sport.series, g.markets.map(marketLabel)).ok)
+    .slice(0, config.inplayMaxGames).map((g) => g.event));
   let calls = 0;
   for (const g of live) {
+    if (isCricket(g.sport) && !cricketCompetition(g.sport.series, g.markets.map(marketLabel)).ok) { rejected.smallCricket += 1; continue; }
     if (calls >= config.inplayMaxGames) break;
     const codes = g.markets.map((m) => marketCode(g.event, m.ticker));
     const sides = eventSides(g.event, codes);

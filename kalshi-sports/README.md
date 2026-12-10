@@ -77,6 +77,13 @@ Pregame bets stop 10 minutes before the start. During the game a separate in-pla
 
 Honest caveat: in-play markets are fast and efficient. A model that sees the score but not possession, injuries or momentum will often be *less* informed than the price. That is why the gates are strict, bets are smaller, and the lab must prove an edge before any real money.
 
+## Cricket: international and big leagues only
+
+Kalshi lists far more cricket than is worth betting on, often mixed into the same series as the big matches. `src/cricket.js` checks each game by its teams:
+
+- **Traded:** matches between two of the 12 ICC full members (senior national teams: India, Australia, England, South Africa, New Zealand, Pakistan, Sri Lanka, West Indies, Bangladesh, Afghanistan, Zimbabwe, Ireland) in Tests, ODIs and T20Is. Also the big leagues: IPL, PSL, The Hundred and CPL (whole series), plus BBL, SA20, ILT20 and MLC (both teams from the same league's team list, since Kalshi puts them in its general T20 series).
+- **Not traded (watch only):** associate nations, "A" sides, Lions, Invitation XIs, domestic first-class, T10s and small T20 leagues.
+
 ## What came from kalshi-cli
 
 [austron24/kalshi-cli](https://github.com/austron24/kalshi-cli) ships Kalshi's OpenAPI spec (v3.3.0). Checking the bot against that spec, and against live data, led to these changes:

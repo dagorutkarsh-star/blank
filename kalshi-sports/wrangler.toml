@@ -34,7 +34,8 @@ SPORTS_TRADING_ENABLED = "true"
 
 # ---- which sports: <the-odds-api sport key>:<Kalshi series ticker>, comma separated ----
 # priority order: when the free Odds API credits are tight, earlier sports get fresh odds first
-SPORTS_MAP = "americanfootball_nfl:KXNFLGAME,basketball_nba:KXNBAGAME,icehockey_nhl:KXNHLGAME,cricket_test_match:KXTESTMATCH,cricket_odi:KXODIMATCH"
+# cricket: only internationals between full members and big leagues are traded (src/cricket.js); BBL/SA20/ILT20/MLC games sit in KXT20MATCH
+SPORTS_MAP = "americanfootball_nfl:KXNFLGAME,basketball_nba:KXNBAGAME,icehockey_nhl:KXNHLGAME,cricket_test_match:KXTESTMATCH,cricket_odi:KXODIMATCH,cricket_international_t20:KXT20MATCH,cricket_ipl:KXIPLGAME,cricket_psl:KXPSLGAME,cricket_caribbean_premier_league:KXCPLMATCH,cricket_the_hundred:KXHUNDREDMATCH"
 # shown live on the dashboard, never traded (women's cricket shares team names with the men's game)
 LIVE_DISPLAY_ONLY_SERIES = "Women's ODI:KXWODIMATCH,Women's Test:KXWTESTMATCH"
 # credits are spread evenly until this day of the month (Odds API monthly reset); never spend below the floor

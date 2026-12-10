@@ -6,6 +6,7 @@ import { eventMilestone, kalshiRequest, milestoneLive, seriesMarkets } from "./k
 import { estimatedStart, eventDateUtc, matchEvents, marketLabel } from "./match.js";
 import { consensus, hasDrawMarket, oddsForSport } from "./odds.js";
 import { clean, feePerContract } from "./util.js";
+import { cricketCompetition, isCricket } from "./cricket.js";
 
 const num = (v) => (v === undefined || v === null || v === "" ? null : Number(v));
 const LIVE_CACHE_MS = 5000;
@@ -79,7 +80,8 @@ export async function liveMarkets(env, config, metaCache, now = Date.now()) {
           }
           s.fair = p;
         }
-        games.push({ sport: sport.label || sport.oddsKey, series: sport.series, traded: Boolean(sport.oddsKey), event, title: sides.map((s) => s.team).join(" vs "), start: new Date(start).toISOString(),
+        const comp = isCricket(sport) ? cricketCompetition(sport.series, sides.map((x) => x.team)) : null;
+        games.push({ sport: sport.label || sport.oddsKey, series: sport.series, traded: Boolean(sport.oddsKey) && (!comp || comp.ok), competition: comp?.competition || null, event, title: sides.map((s) => s.team).join(" vs "), start: new Date(start).toISOString(),
           sides, best, oddsAgeMin, matched: Boolean(match), bets: betsByEvent[event] || null, live: null });
       }
     } catch (error) {

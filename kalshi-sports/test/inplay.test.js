@@ -240,3 +240,22 @@ test("in-play limits: cricket needs 8c, at most 2 live bets per game, add-ons on
   assert.equal(third.orders.length, 0);
   assert.ok(third.inplay.rejected.inplayMaxTrades >= 1);
 });
+
+test("in-play: small-league cricket is skipped without even reading its live feed", async () => {
+  const CEV = "KXODIMATCH-26DEC082215UGAJER";
+  const calls = [];
+  globalThis.fetch = async (input) => {
+    const url = String(input); calls.push(url);
+    const ok = (b) => new Response(JSON.stringify(b), { status: 200 });
+    const mk = (code, team) => ({ event_ticker: CEV, ticker: `${CEV}-${code}`, yes_sub_title: team, status: "active", yes_bid_dollars: "0.5000", yes_ask_dollars: "0.5100" });
+    if (url.includes("/markets?series_ticker=KXODIMATCH")) return ok({ markets: [mk("UGA", "Uganda"), mk("JER", "Jersey")], cursor: "" });
+    return new Response("{}", { status: 404 });
+  };
+  const env = { DB: fakeD1(), SPORTS_TRADING_ENABLED: "true", SPORTS_MAP: "cricket_odi:KXODIMATCH" };
+  await ensureSchema(env);
+  const config = configFromEnv(env);
+  const listings = [{ sport: config.sports[0], markets: (await (await fetch("https://x/markets?series_ticker=KXODIMATCH")).json()).markets }];
+  const s = await inplayScan(env, config, listings, null, async (k, a, load) => load(), Date.parse("2026-12-09T08:00:00Z"));
+  assert.equal(s.rejected.smallCricket, 1);
+  assert.equal(calls.filter((u) => u.includes("milestone")).length, 0);
+});

@@ -231,7 +231,7 @@ function renderLive(d) {
     g.sides.forEach((s, i) => {
       const last = i === g.sides.length - 1;
       rows.push("<tr" + (last ? ' class="gap"' : "") + ">" +
-        (i === 0 ? '<td rowspan="' + g.sides.length + '"><span class="muted">' + esc(g.sport) + (g.traded ? "" : " · watch only") + "</span><br>" + gameStatus(g) + "</td>" : "") +
+        (i === 0 ? '<td rowspan="' + g.sides.length + '"><span class="muted">' + esc(g.sport) + (g.competition && g.traded ? " · " + esc(g.competition) : "") + (g.traded ? "" : g.competition ? " · watch only (small league)" : " · watch only") + "</span><br>" + gameStatus(g) + "</td>" : "") +
         '<td class="team">' + esc(s.team) + "</td>" +
         "<td>" + cents(s.yesBid) + " " + qty(s.yesBidSize) + "</td><td>" + cents(s.yesAsk) + " " + qty(s.yesAskSize) + "</td>" +
         "<td>" + cents(s.last) + " " + up(s.last > 0 && s.previous > 0 ? s.last - s.previous : null) + "</td>" +
