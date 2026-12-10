@@ -140,7 +140,10 @@ export function modelProbs(state, sides, prior, scale = 1) {
   if (spec.kind === "provider") {
     const { home, away, status } = state.provider || {};
     if (!(home > 0 && home < 1 && away > 0 && away < 1) || ["PAUSED", "SUSPENDED", "CLOSED"].includes(status)) return null;
-    if (sides.others.length === 1 && home + away <= 1.02) {
+    // a game with a draw market (Tests): the feed must leave room for the draw. When its two win chances add up to
+    // ~100% it is ignoring the draw, and "no draw" would look certain (it once did, at 30c on Kalshi): don't price it.
+    if (sides.others.length === 1 && home + away > 0.97) return null;
+    if (sides.others.length === 1) {
       const draw = Math.max(0, 1 - home - away), sum = home + away + draw;
       return { [sides.home]: home / sum, [sides.away]: away / sum, [sides.others[0]]: draw / sum };
     }

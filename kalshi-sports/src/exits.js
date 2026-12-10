@@ -72,7 +72,9 @@ export function ruleTriggered(r, obs, mem) {
 export function exitDecision(policy, obs, mem) {
   // update the peak first so trailing stops see this minute's high
   mem.peak = Math.max(mem.peak || 0, obs.bid > 0 ? obs.bid : 0);
-  for (const r of policy.take) if (ruleTriggered(r, obs, mem)) return { reason: ruleId(r), kind: "take" };
+  // a take-profit must actually take a profit: the sale (after its fee) has to beat what was paid (price + fee)
+  const profitable = obs.bid - feePerContract(obs.bid, 100) > obs.entry + (Number.isFinite(obs.entryFee) ? obs.entryFee : 0.02) + EPS;
+  if (profitable) for (const r of policy.take) if (ruleTriggered(r, obs, mem)) return { reason: ruleId(r), kind: "take" };
   for (const r of policy.stop) if (ruleTriggered(r, obs, mem)) return { reason: ruleId(r), kind: "stop" };
   return null;
 }
@@ -81,7 +83,7 @@ export function exitDecision(policy, obs, mem) {
 export function replay(policy, marks, entry, entryFee, payout, startMs) {
   const mem = {};
   for (const m of marks) {
-    const hit = exitDecision(policy, { bid: m.bid, p: m.p, entry, started: Date.parse(m.ts) >= startMs }, mem);
+    const hit = exitDecision(policy, { bid: m.bid, p: m.p, entry, entryFee, started: Date.parse(m.ts) >= startMs }, mem);
     if (hit) return { pc: m.bid - entry - entryFee - feePerContract(m.bid, 1), exitAt: m.ts, exitBid: m.bid, reason: hit.reason };
   }
   return { pc: payout - entry - entryFee, exitAt: null };
@@ -301,7 +303,7 @@ export async function monitorPositions(env, config, now = Date.now()) {
       const held = Number(row.fill_count) - Number(row.exit_contracts || 0);
       if (!(config.exitsEnabled && bid > 0 && held >= 1 && row.status !== "EXITED")) continue; // exited: still marked, for the lab
       const entry = Number(row.average_fill_price_dollars);
-      const hit = exitDecision(policy, { bid, p, entry, started }, { peak: Number(row.peak_bid || 0) });
+      const hit = exitDecision(policy, { bid, p, entry, entryFee: Number(row.average_fee_paid_dollars || 0), started }, { peak: Number(row.peak_bid || 0) });
       if (!hit) continue;
       out.push(await sellPosition(env, config, row, quote, hit));
     } catch (error) {

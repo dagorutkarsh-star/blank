@@ -59,6 +59,7 @@ test("cricket: provider win probability, with the draw for Tests; paused odds ar
   const st = (h, a, status = "") => ({ type: "cricket_match", phase: "live", provider: { home: h, away: a, status } });
   const p = modelProbs(st(0.5, 0.3), { home: "NZ", away: "AUS", others: ["TIE"] });
   close(p.TIE, 0.2, 1e-9);
+  assert.equal(modelProbs(st(0.802, 0.198), { home: "AUS", away: "NZ", others: ["TIE"] }), null, "feed ignoring the draw in a Test is not priced");
   const q = modelProbs(st(0.62, 0.4), { home: "IND", away: "SA", others: [] });
   close(q.IND + q.SA, 1, 1e-9);
   assert.equal(modelProbs(st(0.6, 0.4, "PAUSED"), { home: "IND", away: "SA", others: [] }), null);

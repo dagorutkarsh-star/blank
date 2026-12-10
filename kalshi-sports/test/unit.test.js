@@ -214,3 +214,11 @@ test("hockey: regulation-time three-way lines are kept out of a two-way (incl. O
   assert.ok("Draw" in three.probs);
   assert.equal(consensus(game, cfg, now).books, 2, "default: the kind most (sharp-weighted) books quote");
 });
+
+test("a take-profit never sells at a loss (bid after fee must beat price + fee paid)", async () => {
+  const { exitDecision } = await import("../src/exits.js");
+  const policy = { take: [{ kind: "value", x: 0.03 }], stop: [] };
+  // fair value says 0.52 (wrong), bought at 0.65: selling at 0.64 'because it is above fair' would book a loss
+  assert.equal(exitDecision(policy, { bid: 0.64, p: 0.52, entry: 0.65, entryFee: 0.02, started: false }, {}), null);
+  assert.equal(exitDecision(policy, { bid: 0.72, p: 0.6, entry: 0.65, entryFee: 0.02, started: false }, {}).kind, "take");
+});
