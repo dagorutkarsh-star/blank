@@ -91,10 +91,11 @@ export function replay(policy, marks, entry, entryFee, payout, startMs) {
 
 // ---------- the exit lab ----------
 const STOP_SEEDS = ["loss:0.25", "loss:0.4", "loss:0.6", "doubt:0.03", "doubt:0.06", "trail:0.15", "trail:0.25"];
-const TAKE_SEEDS = ["value:0.02", "value:0.05", "gain:0.5", "gain:0.7", "lock:0.93", "lock:0.97"];
-const LAB_KEY = "exit_lab_v1";
+const TAKE_SEEDS = ["value:0.02", "value:0.03", "value:0.05", "gain:0.5", "gain:0.7", "gain:0.85", "gain:0.95", "lock:0.93", "lock:0.97", "lock:0.98", "lock:0.99"];
+const LAB_KEY = "exit_lab_v2"; // v2 adds take-profit learning; it re-scores every settled trade from its stored marks
+const EXIT_TRADES = "sports_exit_trades_v2";
 const GENERATE_EVERY = 25;
-const MAX_CANDIDATES = 24;
+const MAX_CANDIDATES = 30;
 
 function blankLab() {
   const c = {};
@@ -123,6 +124,24 @@ export function learnedStop(lab, config) {
   }
   return best;
 }
+
+// Take-profit, learned per kind (value / gain / lock): once a kind has candidates scored on enough settled trades, use the
+// one that did best against holding to the end; if even the best of them lost money against holding, drop that kind.
+// Kinds without enough evidence yet keep the starting rule. -> { rules, decided: { kind: "kept"|"retuned"|"dropped"|"starting" } }
+export function learnedTake(lab, config) {
+  const rules = [], decided = {};
+  for (const kind of ["value", "gain", "lock"]) {
+    const start = config.takeRules.find((r) => r.kind === kind);
+    const scored = lab ? Object.values(lab.candidates).filter((c) => c.rule.kind === kind && c.n >= config.stopLearnMinTrades) : [];
+    if (!scored.length) { if (start) { rules.push(start); decided[kind] = "starting"; } continue; }
+    const best = scored.sort((a, b) => stats(b).mean - stats(a).mean)[0];
+    if (stats(best).mean < 0) { decided[kind] = "dropped"; continue; }
+    rules.push(best.rule);
+    decided[kind] = start && ruleId(start) === ruleId(best.rule) ? "kept" : "retuned";
+  }
+  return { rules, decided };
+}
+const activeTake = (lab, config) => (config.takeMode === "learn" ? learnedTake(lab, config).rules : config.takeRules);
 
 function mutate(rule) {
   const r2 = (v) => Math.round(v * 100) / 100;
@@ -157,28 +176,30 @@ export async function ensureExitSchema(env) {
   for (const [name, type] of [["game_status", "TEXT"], ["period", "TEXT"], ["lead", "REAL"]]) {
     if (!have.has(name)) await env.DB.prepare(`ALTER TABLE sports_marks ADD COLUMN ${name} ${type}`).run();
   }
-  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS sports_exit_trades (capture_id TEXT PRIMARY KEY, created_at TEXT, ticker TEXT, entry REAL,
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS ${EXIT_TRADES} (capture_id TEXT PRIMARY KEY, created_at TEXT, ticker TEXT, entry REAL,
     contracts REAL, result TEXT, marks INTEGER, hold_pc REAL, baseline_pc REAL, outcomes TEXT)`).run();
   await ensureInplaySchema(env);
 }
 
 export async function activePolicy(env, config) {
+  const lab = config.stopMode === "learn" || config.takeMode === "learn" ? await loadState(env, LAB_KEY) : null;
+  const take = activeTake(lab, config);
   if (config.stopMode === "learn") {
-    const lab = await loadState(env, LAB_KEY);
     const stop = learnedStop(lab, config);
-    return { take: config.takeRules, stop: stop ? [stop] : [], learned: true };
+    return { take, stop: stop ? [stop] : [], learned: true };
   }
-  return { take: config.takeRules, stop: config.stopRules, learned: false };
+  return { take, stop: config.stopRules, learned: false };
 }
 
 export async function runExitLab(env, config, limit = 20) {
   await ensureExitSchema(env);
   const lab = (await loadState(env, LAB_KEY)) || blankLab();
   const { results = [] } = await env.DB.prepare(`SELECT o.capture_id,o.created_at,o.ticker,o.outcome_side,o.fill_count,o.average_fill_price_dollars,
-      o.average_fee_paid_dollars,o.market_result,o.start_time FROM ${ORDERS} o LEFT JOIN sports_exit_trades x ON x.capture_id=o.capture_id
+      o.average_fee_paid_dollars,o.market_result,o.start_time FROM ${ORDERS} o LEFT JOIN ${EXIT_TRADES} x ON x.capture_id=o.capture_id
     WHERE x.capture_id IS NULL AND o.market_result IN ('yes','no') AND COALESCE(o.fill_count,0)>0
     ORDER BY o.settled_at ASC LIMIT ?`).bind(limit).all();
-  const baselinePolicy = { take: config.takeRules, stop: [] };
+  const take = activeTake(lab, config);
+  const baselinePolicy = { take, stop: [] };
   for (const t of results) {
     const { results: marks = [] } = await env.DB.prepare(`SELECT ts,bid,p FROM sports_marks WHERE capture_id=? ORDER BY ts ASC`).bind(t.capture_id).all();
     const entry = Number(t.average_fill_price_dollars), entryFee = Number(t.average_fee_paid_dollars || 0);
@@ -191,7 +212,7 @@ export async function runExitLab(env, config, limit = 20) {
     for (const [id, c] of Object.entries(lab.candidates)) {
       if (t.created_at < c.createdAt) continue; // new candidates are scored only on trades taken after they existed
       // a stop is tested on top of the active take-profit; a take rule is tested alone (no stop)
-      const policy = STOP_KINDS.has(c.rule.kind) ? { take: config.takeRules, stop: [c.rule] } : { take: [c.rule], stop: [] };
+      const policy = STOP_KINDS.has(c.rule.kind) ? { take, stop: [c.rule] } : { take: [c.rule], stop: [] };
       const r = replay(policy, pts, entry, entryFee, payout, startMs);
       const diff = r.pc - (STOP_KINDS.has(c.rule.kind) ? base.pc : holdPc);
       c.n += 1; c.sumPc += r.pc; c.sumDiff += diff; c.sumDiff2 += diff * diff;
@@ -201,7 +222,7 @@ export async function runExitLab(env, config, limit = 20) {
     lab.baseline.n += 1; lab.baseline.sumPc += base.pc;
     lab.trades += 1; lab.sinceGen += 1;
     if (lab.sinceGen >= GENERATE_EVERY) { lab.sinceGen = 0; evolve(lab, config); }
-    await env.DB.prepare(`INSERT OR IGNORE INTO sports_exit_trades (capture_id,created_at,ticker,entry,contracts,result,marks,hold_pc,baseline_pc,outcomes)
+    await env.DB.prepare(`INSERT OR IGNORE INTO ${EXIT_TRADES} (capture_id,created_at,ticker,entry,contracts,result,marks,hold_pc,baseline_pc,outcomes)
       VALUES (?,?,?,?,?,?,?,?,?,?)`).bind(t.capture_id, t.created_at, t.ticker, entry, Number(t.fill_count), t.market_result, pts.length,
       holdPc, base.pc, JSON.stringify(outcomes)).run();
   }
@@ -216,7 +237,8 @@ export async function exitLabReport(env, config) {
   const lab = await loadState(env, LAB_KEY);
   const policy = await activePolicy(env, config);
   const describe = (rules) => rules.map((r) => ({ id: ruleId(r), label: ruleLabel(r) }));
-  if (!lab) return { active: { take: describe(policy.take), stop: describe(policy.stop), stopMode: config.stopMode }, trades: 0, needTradesToLearn: config.stopLearnMinTrades };
+  const takeDecided = config.takeMode === "learn" ? learnedTake(lab, config).decided : null;
+  if (!lab) return { active: { take: describe(policy.take), stop: describe(policy.stop), stopMode: config.stopMode, takeMode: config.takeMode, takeDecided }, trades: 0, needTradesToLearn: config.stopLearnMinTrades };
   const rows = Object.entries(lab.candidates).map(([id, c]) => {
     const { mean, se } = stats(c);
     return { id, label: ruleLabel(c.rule), type: STOP_KINDS.has(c.rule.kind) ? "stop" : "take", trades: c.n,
@@ -224,7 +246,7 @@ export async function exitLabReport(env, config) {
       exits: c.exits, savedLosses: c.savedLosses, cutWinners: c.cutWinners, learning: c.n < config.stopLearnMinTrades };
   }).sort((a, b) => (b.vsBaseline ?? -9) - (a.vsBaseline ?? -9));
   return {
-    active: { take: describe(policy.take), stop: describe(policy.stop), stopMode: config.stopMode },
+    active: { take: describe(policy.take), stop: describe(policy.stop), stopMode: config.stopMode, takeMode: config.takeMode, takeDecided },
     trades: lab.trades, baselinePerContract: lab.baseline.n ? +(lab.baseline.sumPc / lab.baseline.n).toFixed(4) : null,
     needTradesToLearn: config.stopLearnMinTrades, activeStopSince: lab.activeStopSince, candidates: rows, retired: lab.retired
   };

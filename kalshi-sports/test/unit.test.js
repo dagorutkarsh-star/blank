@@ -222,3 +222,17 @@ test("a take-profit never sells at a loss (bid after fee must beat price + fee p
   assert.equal(exitDecision(policy, { bid: 0.64, p: 0.52, entry: 0.65, entryFee: 0.02, started: false }, {}), null);
   assert.equal(exitDecision(policy, { bid: 0.72, p: 0.6, entry: 0.65, entryFee: 0.02, started: false }, {}).kind, "take");
 });
+
+test("take-profit learning: keeps the starting rule until enough trades, then retunes or drops each kind", async () => {
+  const { learnedTake } = await import("../src/exits.js");
+  const config = { takeRules: [{ kind: "value", x: 0.03 }, { kind: "gain", x: 0.85 }, { kind: "lock", x: 0.98 }], stopLearnMinTrades: 40 };
+  const cand = (kind, x, n, mean) => ({ rule: { kind, x }, n, sumDiff: mean * n, sumDiff2: (mean * mean + 0.0001) * n });
+  assert.deepEqual(learnedTake(null, config).rules, config.takeRules);
+  const lab = { candidates: {
+    a: cand("gain", 0.7, 50, -0.02), b: cand("gain", 0.95, 50, 0.004), c: cand("gain", 0.85, 50, 0.001),
+    d: cand("lock", 0.97, 50, -0.01), e: cand("lock", 0.99, 50, -0.002),
+    f: cand("value", 0.03, 10, 0.05) } };
+  const r = learnedTake(lab, config);
+  assert.deepEqual(r.decided, { value: "starting", gain: "retuned", lock: "dropped" });
+  assert.deepEqual(r.rules, [{ kind: "value", x: 0.03 }, { kind: "gain", x: 0.95 }]);
+});

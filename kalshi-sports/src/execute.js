@@ -32,10 +32,16 @@ async function paperBalance(env, config) {
 export async function eventPositions(env, paper, eventTickers) {
   const out = {};
   if (!eventTickers.length) return out;
-  const { results = [] } = await env.DB.prepare(`SELECT event_ticker,status,backs,max_loss_dollars,realized_pnl_dollars,created_at FROM ${ORDERS}
-    WHERE paper=? AND event_ticker IN (${eventTickers.map(() => "?").join(",")})`).bind(paper ? 1 : 0, ...eventTickers).all();
+  const { results = [] } = await env.DB.prepare(`SELECT event_ticker,status,backs,max_loss_dollars,realized_pnl_dollars,created_at,entry_mode,
+      fill_count,average_fill_price_dollars FROM ${ORDERS}
+    WHERE paper=? AND event_ticker IN (${eventTickers.map(() => "?").join(",")}) ORDER BY created_at ASC`).bind(paper ? 1 : 0, ...eventTickers).all();
   for (const row of results) {
-    const e = (out[row.event_ticker] ||= { backs: [], positions: 0, attempts: 0, exposure: 0, lastAt: 0 });
+    const e = (out[row.event_ticker] ||= { backs: [], positions: 0, attempts: 0, exposure: 0, lastAt: 0, inplay: 0, firstInplayPrice: null });
+    // in-play bets on this game (filled or still working), and the price of the first one
+    if (row.entry_mode === "inplay" && (OPEN_STATUSES.includes(`'${row.status}'`) || ["CLAIMED", "EXITED"].includes(row.status))) {
+      e.inplay += 1;
+      if (e.firstInplayPrice === null && Number(row.fill_count) > 0) e.firstInplayPrice = Number(row.average_fill_price_dollars);
+    }
     e.attempts += 1;
     e.lastAt = Math.max(e.lastAt, Date.parse(row.created_at));
     if (OPEN_STATUSES.includes(`'${row.status}'`) || row.status === "CLAIMED") {

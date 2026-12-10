@@ -84,7 +84,11 @@ export function configFromEnv(env) {
 
     // --- exits: take profit (active) + stop loss (learned by the exit lab, or fixed rules) ---
     exitsEnabled: String(env.SPORTS_EXITS_ENABLED ?? "true").toLowerCase() !== "false",
-    takeRules: parseRules(env.SPORTS_TAKE_PROFIT ?? "value:0.03,gain:0.7,lock:0.96"),
+    // "learn" (default): start from these rules, then the exit lab keeps, retunes or drops each kind of take-profit by how
+    // it did against holding; or a fixed list like "value:0.03,gain:0.85,lock:0.98"
+    takeMode: String(env.SPORTS_TAKE_PROFIT ?? "learn").trim().toLowerCase().startsWith("learn") ? "learn" : "fixed",
+    takeRules: parseRules(String(env.SPORTS_TAKE_PROFIT ?? "learn").trim().toLowerCase().startsWith("learn")
+      ? (String(env.SPORTS_TAKE_PROFIT ?? "").split(/learn:?/i)[1] || "value:0.03,gain:0.85,lock:0.98") : env.SPORTS_TAKE_PROFIT),
     stopMode: String(env.SPORTS_STOP_LOSS ?? "learn").trim().toLowerCase() === "learn" ? "learn" : "fixed",
     stopRules: String(env.SPORTS_STOP_LOSS ?? "learn").trim().toLowerCase() === "learn" ? [] : parseRules(env.SPORTS_STOP_LOSS),
     stopLearnMinTrades: clamp(Math.floor(numberOr(env.SPORTS_STOP_LEARN_MIN_TRADES, 40)), 5, 10000),
@@ -95,9 +99,13 @@ export function configFromEnv(env) {
     inplayEnabled: String(env.SPORTS_INPLAY_ENABLED ?? "true").toLowerCase() !== "false",
     inplayBetDollars: clamp(numberOr(env.SPORTS_INPLAY_BET_DOLLARS, 25), 1, 1e6), // never above SPORTS_MAX_BET_DOLLARS
     inplayMinEdge: clamp(numberOr(env.SPORTS_INPLAY_MIN_EDGE, 0.06), 0.01, 0.5),
-    inplayMaxDisagreement: clamp(numberOr(env.SPORTS_INPLAY_MAX_DISAGREEMENT, 0.2), 0.02, 1),
+    // cricket's live fair value is the data feed's own probability, which has proved no better than Kalshi's: ask for more
+    inplayCricketMinEdge: clamp(numberOr(env.SPORTS_INPLAY_CRICKET_MIN_EDGE, 0.08), 0.01, 0.5),
+    // live bets per game (on top of the overall per-game limit), and add-ons only while the market moves our way
+    inplayMaxTradesPerEvent: clamp(Math.floor(numberOr(env.SPORTS_INPLAY_MAX_TRADES_PER_EVENT, 2)), 1, 50),
+    inplayMaxDisagreement: clamp(numberOr(env.SPORTS_INPLAY_MAX_DISAGREEMENT, 0.12), 0.02, 1),
     inplayMinProbability: clamp(numberOr(env.SPORTS_INPLAY_MIN_PROBABILITY, 0.55), 0.05, 0.99),
-    inplayMinPriceCents: clamp(Math.floor(numberOr(env.SPORTS_INPLAY_MIN_PRICE_CENTS, 10)), 1, 99),
+    inplayMinPriceCents: clamp(Math.floor(numberOr(env.SPORTS_INPLAY_MIN_PRICE_CENTS, 55)), 1, 99),
     inplayMaxPriceCents: clamp(Math.floor(numberOr(env.SPORTS_INPLAY_MAX_PRICE_CENTS, 90)), 1, 99),
     inplayMaxSpreadCents: clamp(Math.floor(numberOr(env.SPORTS_INPLAY_MAX_SPREAD_CENTS, 4)), 1, 50),
     inplayMaxMoveCents: clamp(Math.floor(numberOr(env.SPORTS_INPLAY_MAX_MOVE_CENTS, 6)), 1, 100),

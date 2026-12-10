@@ -74,7 +74,7 @@ export function dashboardHtml() {
     </div>
     <section><h2>In-play model (live matches)</h2><div id="inplay"></div></section>
     <section><h2>Recent trades</h2><div class="scroll" id="recent"></div></section>
-    <section><h2>Stop-loss lab (learning)</h2><div class="scroll" id="lab"></div></section>
+    <section><h2>Exit lab (learning take-profit and stop-loss)</h2><div class="scroll" id="lab"></div></section>
   </main>
   <main id="tabHistory" hidden>
     <div class="tiles" id="histTiles"></div>
@@ -158,7 +158,9 @@ function render(d) {
     " same-side bets per game, max $" + esc(s.maxLossPerEventDollars) + " loss per game · sports: " + esc((s.sports || []).join(", ")) + "</p>";
 
   const ex = d.exits || {}, act = ex.active || {};
-  $("exitsActive").innerHTML = "<p><b>Take profit</b> (active)</p><div class='chips'>" + (act.take || []).map((r) => "<span>" + esc(r.label) + "</span>").join("") + "</div>" +
+  const dec = act.takeDecided || {}, decTxt = Object.entries(dec).filter(([, v]) => v !== "starting").map(([k, v]) => k + " " + v).join(" · ");
+  $("exitsActive").innerHTML = "<p><b>Take profit</b> " + (act.takeMode === "learn" ? "(learned" + (decTxt ? ": " + esc(decTxt) : ", starting rules until " + esc(ex.needTradesToLearn ?? 40) + " settled trades") + ")" : "(fixed)") + "</p><div class='chips'>" +
+    ((act.take || []).length ? act.take.map((r) => "<span>" + esc(r.label) + "</span>").join("") : '<span>none: holding to the end did better</span>') + "</div>" +
     "<p><b>Stop loss</b> " + (act.stopMode === "learn" ? "(learned)" : "(fixed)") + "</p>" +
     ((act.stop || []).length ? "<div class='chips'>" + act.stop.map((r) => "<span>" + esc(r.label) + "</span>").join("") + "</div>"
       : '<p class="muted">Off: no stop rule has beaten holding yet. The lab has scored ' + (ex.trades || 0) + " settled trade" + (ex.trades === 1 ? "" : "s") + " and needs at least " + esc(ex.needTradesToLearn ?? 40) + ".</p>");

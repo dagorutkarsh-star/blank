@@ -223,7 +223,7 @@ export function kalshiLine(markets, eventTicker) {
 export function emptyInplayRejections() {
   return { notLive: 0, badFeed: 0, noPrior: 0, noModel: 0, overtime: 0, lateGame: 0, wideSpread: 0, overPriceCap: 0, lowProbability: 0,
     lowEdge: 0, tooBig: 0, unconfirmed: 0, marketMoving: 0, eventMaxTrades: 0, eventCooldown: 0, eventLossCap: 0, conflictsWithPosition: 0,
-    notProvenForLive: 0 };
+    notProvenForLive: 0, inplayMaxTrades: 0, priceMovedAgainst: 0 };
 }
 
 // listings: [{ sport, markets }] (from scan). lab: loadState("inplay_lab").
@@ -324,7 +324,9 @@ export async function inplayScan(env, config, listings, lab, metaCache, now = Da
       if (existing.positions >= config.maxTradesPerEvent) { rejected.eventMaxTrades += 1; continue; }
       if (existing.lastAt && now - existing.lastAt < config.eventCooldownSeconds * 1e3) { rejected.eventCooldown += 1; continue; }
     }
+    if (existing && existing.inplay >= config.inplayMaxTradesPerEvent) { rejected.inplayMaxTrades += 1; continue; }
     if (!config.paper && !lab?.types?.[ms.type]?.beatsMarket) { rejected.notProvenForLive += 1; continue; }
+    const minEdge = spec.kind === "provider" ? config.inplayCricketMinEdge : config.inplayMinEdge;
     let feeRate = config.feeRate;
     try {
       const fees = await metaCache(`fees:${g.sport.series}`, 6 * 36e5, () => seriesFees(g.sport.series));
@@ -345,7 +347,7 @@ export async function inplayScan(env, config, listings, lab, metaCache, now = Da
         if (p < config.inplayMinProbability) { rejected.lowProbability += 1; continue; }
         if (!(ask >= config.inplayMinPriceCents / 100 - 1e-9 && ask <= config.inplayMaxPriceCents / 100 + 1e-9)) { rejected.overPriceCap += 1; continue; }
         const gap = p - ask, edge = gap - feePerContract(ask, 100, feeRate);
-        if (edge < config.inplayMinEdge) { rejected.lowEdge += 1; continue; }
+        if (edge < minEdge) { rejected.lowEdge += 1; continue; }
         if (gap > config.inplayMaxDisagreement + 1e-9) { rejected.tooBig += 1; continue; }
         // confirmation: the same score a minute ago, the model already disagreeing the same way, and a market that is not mid-swing
         // cricket: runs change almost every ball, so "same score" would block every trade; the feed's own
@@ -354,13 +356,17 @@ export async function inplayScan(env, config, listings, lab, metaCache, now = Da
           : code === sides.home ? state.home - state.away : code === sides.away ? state.away - state.home : null;
         if (!p0 || !(p0.mid > 0) || !Number.isFinite(p0.model_p) || (lead !== null && p0.lead !== lead)) { rejected.unconfirmed += 1; continue; }
         const prevGap = direction === "yes" ? p0.model_p - p0.mid : p0.mid - p0.model_p;
-        if (prevGap < config.inplayMinEdge / 2) { rejected.unconfirmed += 1; continue; }
+        if (prevGap < minEdge / 2) { rejected.unconfirmed += 1; continue; }
         if (Math.abs(mid(m) - p0.mid) > config.inplayMaxMoveCents / 100 + 1e-9) { rejected.marketMoving += 1; continue; }
         const backs = direction === "yes" ? code : codes.filter((c) => c !== code).sort().join("|");
         if (existing?.backs?.length && existing.backs.some((b) => b !== backs)) { rejected.conflictsWithPosition += 1; continue; }
         if (room < ask + feePerContract(ask, 1, feeRate)) { rejected.eventLossCap += 1; continue; }
+        // an add-on is allowed only if the market has moved our way since the first live bet (our side's price is
+        // not lower): buying more as the price falls is doubling down on the model being wrong
+        if (existing?.firstInplayPrice > 0 && ask < existing.firstInplayPrice - 1e-9) { rejected.priceMovedAgainst += 1; continue; }
         if (!best || edge > best.edge) {
           best = {
+            min_edge: minEdge,
             fee_rate: feeRate,
             capture_id: `SPORTS:${g.event}:${(existing?.attempts || 0) + 1}`,
             backs, lane_id: m.ticker.split("-")[0], event_ticker: g.event, odds_game_id: null,

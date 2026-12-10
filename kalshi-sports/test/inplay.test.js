@@ -198,10 +198,10 @@ test("cricket in-play: runs ticking up between minutes do not block the confirma
     const ok = (b) => new Response(JSON.stringify(b), { status: 200 });
     const mk = (code, team, yb, ya) => ({ event_ticker: CEV, ticker: `${CEV}-${code}`, yes_sub_title: team, status: "active",
       yes_bid_dollars: yb.toFixed(4), yes_ask_dollars: ya.toFixed(4), no_bid_dollars: (1 - ya).toFixed(4), no_ask_dollars: (1 - yb).toFixed(4) });
-    if (url.includes("/markets?series_ticker=KXODIMATCH")) return ok({ markets: [mk("BAN", "Bangladesh", 0.45, 0.46), mk("SA", "South Africa", 0.54, 0.55)], cursor: "" });
+    if (url.includes("/markets?series_ticker=KXODIMATCH")) return ok({ markets: [mk("BAN", "Bangladesh", 0.55, 0.56), mk("SA", "South Africa", 0.44, 0.45)], cursor: "" });
     if (url.includes(`/milestones?related_event_ticker=${CEV}`)) return ok({ milestones: [{ id: "c1", type: "cricket_match", primary_event_tickers: [CEV] }] });
     if (url.includes("/live_data/cricket_match/milestone/c1")) return ok({ live_data: { details: { status: "live", widget_status: "live", home_total_runs: state.runs, away_total_runs: 250,
-      home_win_probability: 0.36, away_win_probability: 0.64, odds_status: "OPEN", cricket_result: { scoreboard: { home: "South Africa", away: "Bangladesh" } } } } });
+      home_win_probability: 0.34, away_win_probability: 0.66, odds_status: "OPEN", cricket_result: { scoreboard: { home: "South Africa", away: "Bangladesh" } } } } });
     if (/\/series\/[A-Z]+$/.test(url)) return ok({ series: { fee_type: "quadratic", fee_multiplier: 1 } });
     return new Response("{}", { status: 404 });
   };
@@ -214,5 +214,29 @@ test("cricket in-play: runs ticking up between minutes do not block the confirma
   state.runs = 143; // a few balls later
   const s = await inplayScan(env, config, listings, null, cache, NOWC + 6e4);
   assert.equal(s.signals.length, 1, JSON.stringify(s.rejected));
-  assert.equal(s.signals[0].backs, "BAN"); // feed says Bangladesh 64%, Kalshi asks 46c
+  assert.equal(s.signals[0].backs, "BAN"); // feed says Bangladesh 66%, Kalshi asks 56c: ~8.3c after fees, just over cricket's 8c bar
+});
+
+test("in-play limits: cricket needs 8c, at most 2 live bets per game, add-ons only while the price moves our way", async () => {
+  const state = { live: liveDetails(24, 17, 4, "10:00") };
+  globalThis.fetch = liveFetch(state);
+  const env = await setup({ SPORTS_MAX_TRADES_PER_EVENT: "10", SPORTS_EVENT_COOLDOWN_SECONDS: "0" });
+  await runAutoTrading(env, LIVE_NOW);
+  const first = await runAutoTrading(env, LIVE_NOW + 6e4);
+  assert.equal(first.orders[0]?.status, "FILLED", JSON.stringify(first.inplay?.rejected));
+  // price drops (market moving against Buffalo) while the model still likes it: no add-on
+  state.buf = [0.79, 0.81];
+  await runAutoTrading(env, LIVE_NOW + 2 * 6e4);
+  const down = await runAutoTrading(env, LIVE_NOW + 3 * 6e4);
+  assert.equal(down.orders.length, 0);
+  assert.ok(down.inplay.rejected.priceMovedAgainst >= 1, JSON.stringify(down.inplay.rejected));
+  // price moves our way (and the model moves further): one add-on, then the 2-per-game limit
+  state.buf = [0.84, 0.86];
+  state.live = liveDetails(27, 17, 4, "10:00");
+  await runAutoTrading(env, LIVE_NOW + 4 * 6e4);
+  const up = await runAutoTrading(env, LIVE_NOW + 5 * 6e4);
+  assert.equal(up.orders[0]?.status, "FILLED", JSON.stringify(up.inplay?.rejected));
+  const third = await runAutoTrading(env, LIVE_NOW + 6 * 6e4);
+  assert.equal(third.orders.length, 0);
+  assert.ok(third.inplay.rejected.inplayMaxTrades >= 1);
 });
