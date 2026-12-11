@@ -97,6 +97,8 @@ export function configFromEnv(env) {
 
     // --- in-play (live match) trading with the score model (src/inplay.js) ---
     inplayEnabled: String(env.SPORTS_INPLAY_ENABLED ?? "true").toLowerCase() !== "false",
+    // pregame (sportsbook-edge) bets; off = in-play only. The pregame scan still runs: it records the line the in-play model starts from
+    pregameEnabled: String(env.SPORTS_PREGAME_ENABLED ?? "true").toLowerCase() !== "false",
     inplayBetDollars: clamp(numberOr(env.SPORTS_INPLAY_BET_DOLLARS, 25), 1, 1e6), // never above SPORTS_MAX_BET_DOLLARS
     inplayMinEdge: clamp(numberOr(env.SPORTS_INPLAY_MIN_EDGE, 0.06), 0.01, 0.5),
     // cricket's live fair value is the data feed's own probability, which has proved no better than Kalshi's: ask for more

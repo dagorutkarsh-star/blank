@@ -155,6 +155,10 @@ Suggested path: run in paper mode for at least a few hundred settled trades, the
 npm test     # Node 22+, no dependencies; includes a full paper run against mocked Kalshi + Odds APIs
 ```
 
+## In-play only
+
+Pregame betting is off (`SPORTS_PREGAME_ENABLED = "false"`): the bot bets only during games. The pregame scan still runs every minute, because it records the line the in-play model starts from; its edges show on the dashboard as watch-only. Open pregame bets are still marked, exited and settled. Set it to `"true"` to turn pregame bets back on.
+
 ## Closing-line value, recency weighting, Kelly sizing, backtest
 
 - **Closing-line value (CLV)**: every bet is compared with the market after it was placed. This includes our side's mid price about 5 minutes later. For pregame bets, it also includes the last mid before the start. Both are shown in cents vs our fill on the *Bet history* tab: per bet, by sport and mode, plus a verdict. Older marks without a stored ask use the bid, which understates CLV by about half the spread. `/marks?id=<capture_id>` shows the raw marks for one bet.

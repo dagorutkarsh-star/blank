@@ -298,3 +298,14 @@ test("live markets: prices, fair value from cache (no credits), edge, bot bets",
   assert.ok(g.best.edge > 0.02);
   assert.equal(g.bets.n, 1);
 });
+
+test("in-play only: with pregame betting off, a qualifying pregame edge places no order", async () => {
+  const state = { calls: [], result: null };
+  globalThis.fetch = mockFetch(state);
+  const env = { DB: fakeD1(), SPORTS_TRADING_ENABLED: "true", ODDS_API_KEY: "test", SPORTS_PREGAME_ENABLED: "false" };
+  const run = await runAutoTrading(env, NOW);
+  assert.equal(run.orders.length, 0, JSON.stringify(run.orders));
+  const n = env.DB._db.prepare(`SELECT COUNT(*) AS n FROM sports_orders`).get().n;
+  assert.equal(n, 0);
+  assert.ok(state.calls.some((u) => u.includes("the-odds-api")), "pregame scan still runs (lines for the in-play model)");
+});

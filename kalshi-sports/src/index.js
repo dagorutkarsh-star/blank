@@ -156,7 +156,7 @@ export async function runAutoTrading(env, now = Date.now()) {
   const { signals, rejected, sports, listings } = await scan(env, config, now);
   const orders = [];
   let attempted = 0;
-  for (const signal of signals) {
+  for (const signal of config.pregameEnabled ? signals : []) {
     if (attempted >= config.maxOrdersPerRun) break;
     const size = await sizeNextTrade(env, config, signal);
     if (size.wait) { orders.push({ captureId: signal.capture_id, status: "WAITING_FOR_LAST_RESULT", reason: size.reason }); break; }
@@ -196,7 +196,8 @@ export async function runAutoTrading(env, now = Date.now()) {
     }
   }
   const evaluation = {
-    evaluatedAt: iso(now), mode, result: signals.length || inplay?.signals?.length ? "QUALIFIED" : "NO_QUALIFYING_MARKET", rejected, sports,
+    evaluatedAt: iso(now), mode, result: (config.pregameEnabled && signals.length) || inplay?.signals?.length ? "QUALIFIED" : "NO_QUALIFYING_MARKET", rejected, sports,
+    pregameEnabled: config.pregameEnabled,
     inplay: inplay && (inplay.error ? inplay : { liveGames: inplay.liveGames, feedCalls: inplay.feedCalls, rejected: inplay.rejected, games: inplay.games.slice(0, 25),
       candidates: inplay.signals.slice(0, 5).map((s) => ({ game: s.game, state: s.state, ticker: s.ticker, side: s.direction, team: s.team, p: +s.probability.toFixed(4), ask: s.ask, edge: +s.edge.toFixed(4) })) }),
     candidates: signals.slice(0, 10).map((s) => ({ game: s.game, ticker: s.ticker, side: s.direction, team: s.team, p: +s.probability.toFixed(4), ask: s.ask, edge: +s.edge.toFixed(4), books: s.books })),
@@ -244,6 +245,7 @@ async function statusReport(env) {
     guard: await lossGuard(env, config),
     lastEvaluation: await loadState(env, "last_evaluation"),
     exits: await exitLabReport(env, config),
+    pregame: { enabled: config.pregameEnabled },
     inplay: { enabled: config.inplayEnabled, betDollars: Math.min(config.inplayBetDollars, config.maxBetDollars), minEdge: config.inplayMinEdge,
       labMinGames: config.inplayLabMinGames, labMinObs: config.inplayLabMinObs, lab: await loadState(env, "inplay_lab") },
     sizing: { kellyMode: config.kellyMode, fraction: config.kellyFraction, bankroll: config.kellyBankrollDollars, minClvBets: config.kellyMinClvBets,

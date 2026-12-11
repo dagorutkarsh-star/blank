@@ -155,7 +155,7 @@ function render(d) {
   const cands = (ev.candidates || []).map((c) => "<tr><td class='wrap'>" + esc(c.game) + "</td><td>" + esc(c.side.toUpperCase() + " " + c.team) + "</td><td>" + cents(c.ask) + " vs " + pct(c.p) + "</td><td class='pos'>+" + (c.edge * 100).toFixed(1) + "¢</td></tr>").join("");
   $("run").innerHTML = '<p><b>' + esc(ev.result || "no run yet") + '</b> <span class="muted">' + when(ev.evaluatedAt) + "</span></p>" +
     (sports ? "<table>" + sports + "</table>" : "") + (rej ? '<p class="muted" style="margin:10px 0 4px">Why games were passed over</p><div class="chips">' + rej + "</div>" : "") +
-    (cands ? '<p class="muted" style="margin:10px 0 4px">Qualifying right now</p><table>' + cands + "</table>" : "") +
+    (cands ? '<p class="muted" style="margin:10px 0 4px">' + (ev.pregameEnabled === false ? "Pregame edges right now (watch only: pregame betting is off)" : "Qualifying right now") + '</p><table>' + cands + "</table>" : "") +
     '<p class="muted" style="margin-top:10px">Rules: ~$' + esc(s.betDollars) + " per bet (max $" + esc(s.maxBetDollars) + "), up to " + esc(s.maxTradesPerEvent) +
     " same-side bets per game, max $" + esc(s.maxLossPerEventDollars) + " loss per game · sports: " + esc((s.sports || []).join(", ")) + "</p>";
 
