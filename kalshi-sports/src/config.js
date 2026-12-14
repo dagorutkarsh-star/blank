@@ -102,6 +102,11 @@ export function configFromEnv(env) {
     inplayBetDollars: clamp(numberOr(env.SPORTS_INPLAY_BET_DOLLARS, 25), 1, 1e6), // never above SPORTS_MAX_BET_DOLLARS
     inplayMinEdge: clamp(numberOr(env.SPORTS_INPLAY_MIN_EDGE, 0.06), 0.01, 0.5),
     // cricket's live fair value is the data feed's own probability, which has proved no better than Kalshi's: ask for more
+    // in-play changes from the first 99 paper bets (Dec 2026): no cricket, hold to settlement, NBA/NFL model halfway to the market
+    inplayCricketEnabled: String(env.SPORTS_INPLAY_CRICKET ?? "false").toLowerCase() === "true",
+    inplayExits: String(env.SPORTS_INPLAY_EXITS ?? "false").toLowerCase() === "true", // false = hold in-play bets to settlement
+    inplayMarginModelWeight: clamp(numberOr(env.SPORTS_INPLAY_MODEL_WEIGHT_NBA_NFL, 0.5), 0, 1), // 1 = model alone, 0 = market alone
+    inplayMarginMaxPriceCents: clamp(Math.floor(numberOr(env.SPORTS_INPLAY_MAX_PRICE_CENTS_NBA_NFL, 75)), 1, 99),
     inplayCricketMinEdge: clamp(numberOr(env.SPORTS_INPLAY_CRICKET_MIN_EDGE, 0.08), 0.01, 0.5),
     // live bets per game (on top of the overall per-game limit), and add-ons only while the market moves our way
     inplayMaxTradesPerEvent: clamp(Math.floor(numberOr(env.SPORTS_INPLAY_MAX_TRADES_PER_EVENT, 2)), 1, 50),

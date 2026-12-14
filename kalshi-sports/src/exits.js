@@ -339,6 +339,7 @@ export async function monitorPositions(env, config, now = Date.now()) {
       if (peak > Number(row.peak_bid || 0)) await updateOrder(env, row.capture_id, { peak_bid: peak });
       const held = Number(row.fill_count) - Number(row.exit_contracts || 0);
       if (!(config.exitsEnabled && bid > 0 && held >= 1 && row.status !== "EXITED")) continue; // exited: still marked, for the lab
+      if (row.entry_mode === "inplay" && !config.inplayExits) continue; // in-play bets are held to settlement (selling early cost ~$94 in paper)
       const entry = Number(row.average_fill_price_dollars);
       const hit = exitDecision(policy, { bid, p, entry, entryFee: Number(row.average_fee_paid_dollars || 0), started }, { peak: Number(row.peak_bid || 0) });
       if (!hit) continue;

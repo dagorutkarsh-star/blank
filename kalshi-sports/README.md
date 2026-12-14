@@ -159,6 +159,15 @@ npm test     # Node 22+, no dependencies; includes a full paper run against mock
 
 Pregame betting is off (`SPORTS_PREGAME_ENABLED = "false"`): the bot bets only during games. The pregame scan still runs every minute, because it records the line the in-play model starts from; its edges show on the dashboard as watch-only. Open pregame bets are still marked, exited and settled. Set it to `"true"` to turn pregame bets back on.
 
+## In-play changes after the first 99 paper bets (Dec 14, 2026)
+
+The first 99 in-play paper bets lost $149 (−6.2%). The three biggest causes were cricket (−$165), the score model being overconfident in NBA and NFL, and selling winners early (about −$94).
+- **In-play cricket is off** (`SPORTS_INPLAY_CRICKET`).
+- **In-play bets are held to settlement** (`SPORTS_INPLAY_EXITS = "false"`). The exit lab still records their marks.
+- **NBA and NFL**: the model's win chance is averaged with Kalshi's mid (`SPORTS_INPLAY_MODEL_WEIGHT_NBA_NFL = 0.5`), and entries are capped at 75¢. NHL is unchanged.
+
+500-game backtest (`node scripts/backtest.mjs --games 500 --weight 0.5 --marginMaxPrice 0.75`): 208 bets, −$22.61 (−0.4%), max drawdown $224. Before the change it was 431 bets, −$224 (−2.1%), max drawdown $558.
+
 ## Closing-line value, recency weighting, Kelly sizing, backtest
 
 - **Closing-line value (CLV)**: every bet is compared with the market after it was placed. This includes our side's mid price about 5 minutes later. For pregame bets, it also includes the last mid before the start. Both are shown in cents vs our fill on the *Bet history* tab: per bet, by sport and mode, plus a verdict. Older marks without a stored ask use the bid, which understates CLV by about half the spread. `/marks?id=<capture_id>` shows the raw marks for one bet.

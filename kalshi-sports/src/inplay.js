@@ -224,7 +224,7 @@ export function kalshiLine(markets, eventTicker) {
 export function emptyInplayRejections() {
   return { notLive: 0, badFeed: 0, noPrior: 0, noModel: 0, overtime: 0, lateGame: 0, wideSpread: 0, overPriceCap: 0, lowProbability: 0,
     lowEdge: 0, tooBig: 0, unconfirmed: 0, marketMoving: 0, eventMaxTrades: 0, eventCooldown: 0, eventLossCap: 0, conflictsWithPosition: 0,
-    notProvenForLive: 0, inplayMaxTrades: 0, priceMovedAgainst: 0, smallCricket: 0 };
+    notProvenForLive: 0, inplayMaxTrades: 0, priceMovedAgainst: 0, smallCricket: 0, cricketOff: 0 };
 }
 
 // listings: [{ sport, markets }] (from scan). lab: loadState("inplay_lab").
@@ -254,10 +254,11 @@ export async function inplayScan(env, config, listings, lab, metaCache, now = Da
     if (line) await recordPregame(env, g.event, { start: new Date(g.start).toISOString(), kalshi: line }, now);
   }
   live.sort((a, b) => a.start - b.start);
-  const existingByEvent = await eventPositions(env, config.paper, live.filter((g) => !isCricket(g.sport) || cricketCompetition(g.sport.series, g.markets.map(marketLabel)).ok)
+  const existingByEvent = await eventPositions(env, config.paper, live.filter((g) => !isCricket(g.sport) || (config.inplayCricketEnabled && cricketCompetition(g.sport.series, g.markets.map(marketLabel)).ok))
     .slice(0, config.inplayMaxGames).map((g) => g.event));
   let calls = 0;
   for (const g of live) {
+    if (isCricket(g.sport) && !config.inplayCricketEnabled) { rejected.cricketOff += 1; continue; } // in-play cricket off (no edge in paper)
     if (isCricket(g.sport) && !cricketCompetition(g.sport.series, g.markets.map(marketLabel)).ok) { rejected.smallCricket += 1; continue; }
     if (calls >= config.inplayMaxGames) break;
     const codes = g.markets.map((m) => marketCode(g.event, m.ticker));
@@ -338,8 +339,12 @@ export async function inplayScan(env, config, listings, lab, metaCache, now = Da
     } catch { continue; }
     const room = config.maxLossPerEventDollars - (existing?.exposure || 0);
     let best = null;
+    // NBA / NFL: the model was overconfident in paper trading, so it is pulled toward the market's own price
+    const w = spec.kind === "margin" ? config.inplayMarginModelWeight : 1;
+    const blend = (model, market) => (w === 1 || !(market > 0 && market < 1) ? model : w * model + (1 - w) * market);
+    const maxPriceCents = spec.kind === "margin" ? Math.min(config.inplayMaxPriceCents, config.inplayMarginMaxPriceCents) : config.inplayMaxPriceCents;
     for (const m of g.markets) {
-      const code = marketCode(g.event, m.ticker), q = probs[code];
+      const code = marketCode(g.event, m.ticker), q = blend(probs[code], mid(m));
       if (!Number.isFinite(q)) continue;
       const yb = num(m.yes_bid_dollars), ya = num(m.yes_ask_dollars), nb = num(m.no_bid_dollars), na = num(m.no_ask_dollars);
       if (!(ya > 0 && yb > 0) || ya - yb > config.inplayMaxSpreadCents / 100 + 1e-9) { rejected.wideSpread += 1; continue; }
@@ -348,7 +353,7 @@ export async function inplayScan(env, config, listings, lab, metaCache, now = Da
         const p = direction === "yes" ? q : 1 - q;
         const ask = direction === "yes" ? ya : na > 0 ? na : 1 - yb;
         if (p < config.inplayMinProbability) { rejected.lowProbability += 1; continue; }
-        if (!(ask >= config.inplayMinPriceCents / 100 - 1e-9 && ask <= config.inplayMaxPriceCents / 100 + 1e-9)) { rejected.overPriceCap += 1; continue; }
+        if (!(ask >= config.inplayMinPriceCents / 100 - 1e-9 && ask <= maxPriceCents / 100 + 1e-9)) { rejected.overPriceCap += 1; continue; }
         const gap = p - ask, edge = gap - feePerContract(ask, 100, feeRate);
         if (edge < minEdge) { rejected.lowEdge += 1; continue; }
         if (gap > config.inplayMaxDisagreement + 1e-9) { rejected.tooBig += 1; continue; }
@@ -358,7 +363,8 @@ export async function inplayScan(env, config, listings, lab, metaCache, now = Da
         const lead = spec.kind === "provider" ? null
           : code === sides.home ? state.home - state.away : code === sides.away ? state.away - state.home : null;
         if (!p0 || !(p0.mid > 0) || !Number.isFinite(p0.model_p) || (lead !== null && p0.lead !== lead)) { rejected.unconfirmed += 1; continue; }
-        const prevGap = direction === "yes" ? p0.model_p - p0.mid : p0.mid - p0.model_p;
+        const prevModel = blend(p0.model_p, p0.mid); // the same blend a minute earlier
+        const prevGap = direction === "yes" ? prevModel - p0.mid : p0.mid - prevModel;
         if (prevGap < minEdge / 2) { rejected.unconfirmed += 1; continue; }
         if (Math.abs(mid(m) - p0.mid) > config.inplayMaxMoveCents / 100 + 1e-9) { rejected.marketMoving += 1; continue; }
         const backs = direction === "yes" ? code : codes.filter((c) => c !== code).sort().join("|");
@@ -370,6 +376,8 @@ export async function inplayScan(env, config, listings, lab, metaCache, now = Da
         if (!best || edge > best.edge) {
           best = {
             min_edge: minEdge,
+            max_price_cents: maxPriceCents,
+            model_raw: Math.round((direction === "yes" ? probs[code] : 1 - probs[code]) * 1e4) / 1e4,
             fee_rate: feeRate,
             capture_id: `SPORTS:${g.event}:${(existing?.attempts || 0) + 1}`,
             backs, lane_id: m.ticker.split("-")[0], event_ticker: g.event, odds_game_id: null,

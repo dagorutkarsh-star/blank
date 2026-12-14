@@ -97,7 +97,7 @@ const liveDetails = (home, away, quarter, clock) => ({ status: "inprogress", wid
   last_updated_ts: Math.floor(LIVE_NOW / 1e3) - 20, is_under_review: false, pending_try: false, result_pending: false });
 
 async function setup(extraEnv = {}) {
-  const env = { DB: fakeD1(), SPORTS_TRADING_ENABLED: "true", ODDS_API_KEY: "test", SPORTS_MAP: "americanfootball_nfl:KXNFLGAME", ...extraEnv };
+  const env = { DB: fakeD1(), SPORTS_TRADING_ENABLED: "true", ODDS_API_KEY: "test", SPORTS_MAP: "americanfootball_nfl:KXNFLGAME", SPORTS_INPLAY_CRICKET: "true", SPORTS_INPLAY_MODEL_WEIGHT_NBA_NFL: "1", SPORTS_INPLAY_MAX_PRICE_CENTS_NBA_NFL: "90", ...extraEnv };
   await ensureInplaySchema(env);
   // pregame sportsbook line, recorded 30 minutes before kickoff: Buffalo (home) 60%
   await recordPregame(env, EVENT, { start: new Date(START).toISOString(), names: { BUF: "Buffalo Bills", KC: "Kansas City Chiefs" }, odds: { BUF: 0.6, KC: 0.4 } }, START - 30 * 6e4);
@@ -155,7 +155,7 @@ test("in-play: a score change between minutes resets the confirmation; late game
 test("in-play: no pregame line recorded -> no trade; real money needs the lab's proof", async () => {
   const state = { live: liveDetails(24, 17, 4, "10:00") };
   globalThis.fetch = liveFetch(state);
-  const env = { DB: fakeD1(), SPORTS_TRADING_ENABLED: "true", ODDS_API_KEY: "test", SPORTS_MAP: "americanfootball_nfl:KXNFLGAME" };
+  const env = { DB: fakeD1(), SPORTS_TRADING_ENABLED: "true", ODDS_API_KEY: "test", SPORTS_MAP: "americanfootball_nfl:KXNFLGAME", SPORTS_INPLAY_CRICKET: "true", SPORTS_INPLAY_MODEL_WEIGHT_NBA_NFL: "1", SPORTS_INPLAY_MAX_PRICE_CENTS_NBA_NFL: "90" };
   const r = await runAutoTrading(env, LIVE_NOW);
   assert.ok(r.inplay.rejected.noPrior >= 1);
 
@@ -205,7 +205,7 @@ test("cricket in-play: runs ticking up between minutes do not block the confirma
     if (/\/series\/[A-Z]+$/.test(url)) return ok({ series: { fee_type: "quadratic", fee_multiplier: 1 } });
     return new Response("{}", { status: 404 });
   };
-  const env = { DB: fakeD1(), SPORTS_TRADING_ENABLED: "true", SPORTS_MAP: "cricket_odi:KXODIMATCH" };
+  const env = { DB: fakeD1(), SPORTS_TRADING_ENABLED: "true", SPORTS_MAP: "cricket_odi:KXODIMATCH", SPORTS_INPLAY_CRICKET: "true", SPORTS_INPLAY_MODEL_WEIGHT_NBA_NFL: "1", SPORTS_INPLAY_MAX_PRICE_CENTS_NBA_NFL: "90" };
   await ensureSchema(env);
   const config = configFromEnv(env);
   const listings = [{ sport: config.sports[0], markets: (await (await fetch("https://x/markets?series_ticker=KXODIMATCH")).json()).markets }];
@@ -251,11 +251,74 @@ test("in-play: small-league cricket is skipped without even reading its live fee
     if (url.includes("/markets?series_ticker=KXODIMATCH")) return ok({ markets: [mk("UGA", "Uganda"), mk("JER", "Jersey")], cursor: "" });
     return new Response("{}", { status: 404 });
   };
-  const env = { DB: fakeD1(), SPORTS_TRADING_ENABLED: "true", SPORTS_MAP: "cricket_odi:KXODIMATCH" };
+  const env = { DB: fakeD1(), SPORTS_TRADING_ENABLED: "true", SPORTS_MAP: "cricket_odi:KXODIMATCH", SPORTS_INPLAY_CRICKET: "true", SPORTS_INPLAY_MODEL_WEIGHT_NBA_NFL: "1", SPORTS_INPLAY_MAX_PRICE_CENTS_NBA_NFL: "90" };
   await ensureSchema(env);
   const config = configFromEnv(env);
   const listings = [{ sport: config.sports[0], markets: (await (await fetch("https://x/markets?series_ticker=KXODIMATCH")).json()).markets }];
   const s = await inplayScan(env, config, listings, null, async (k, a, load) => load(), Date.parse("2026-12-09T08:00:00Z"));
   assert.equal(s.rejected.smallCricket, 1);
+  assert.equal(calls.filter((u) => u.includes("milestone")).length, 0);
+});
+
+// ---- the Dec 2026 in-play changes (defaults) ----
+const NEW_DEFAULTS = { SPORTS_INPLAY_CRICKET: "false", SPORTS_INPLAY_MODEL_WEIGHT_NBA_NFL: "0.5", SPORTS_INPLAY_MAX_PRICE_CENTS_NBA_NFL: "75" };
+
+test("NBA/NFL in-play: model pulled halfway to the market, and nothing above 75c", async () => {
+  // model ~0.91 vs Kalshi 0.80/0.82: blended 0.86 is only ~3c over the ask, and 82c is above the cap
+  const state = { live: liveDetails(24, 17, 4, "10:00") };
+  globalThis.fetch = liveFetch(state);
+  const env = await setup(NEW_DEFAULTS);
+  await runAutoTrading(env, LIVE_NOW);
+  const r = await runAutoTrading(env, LIVE_NOW + 6e4);
+  assert.equal(r.orders.length, 0, JSON.stringify(r.orders));
+  assert.ok(r.inplay.rejected.overPriceCap >= 1, JSON.stringify(r.inplay.rejected));
+  // same game, Kalshi at 0.70/0.72: blended 0.81 -> 9c over the ask, under the cap -> buys
+  const s2 = { live: liveDetails(24, 17, 4, "10:00"), buf: [0.7, 0.72] };
+  globalThis.fetch = liveFetch(s2);
+  const env2 = await setup(NEW_DEFAULTS);
+  await runAutoTrading(env2, LIVE_NOW);
+  const r2 = await runAutoTrading(env2, LIVE_NOW + 6e4);
+  assert.equal(r2.orders.length, 1, JSON.stringify(r2.inplay.rejected));
+  const row = env2.DB._db.prepare(`SELECT signal_probability, average_fill_price_dollars FROM sports_orders`).get();
+  assert.ok(row.signal_probability > 0.79 && row.signal_probability < 0.83, `blended p ${row.signal_probability}`);
+  assert.ok(row.average_fill_price_dollars <= 0.75);
+});
+
+test("in-play bets are held to settlement: no take-profit sale even at 99c", async () => {
+  const s = { live: liveDetails(24, 17, 4, "10:00"), buf: [0.7, 0.72] };
+  globalThis.fetch = liveFetch(s);
+  const env = await setup({ ...NEW_DEFAULTS, SPORTS_TAKE_PROFIT: "value:0.03,gain:0.85,lock:0.98" });
+  await runAutoTrading(env, LIVE_NOW);
+  await runAutoTrading(env, LIVE_NOW + 6e4);
+  assert.equal(env.DB._db.prepare(`SELECT status FROM sports_orders`).get().status, "FILLED");
+  s.buf = [0.99, 1];
+  await runAutoTrading(env, LIVE_NOW + 2 * 6e4);
+  assert.equal(env.DB._db.prepare(`SELECT status FROM sports_orders`).get().status, "FILLED", "held, not sold");
+  // with in-play exits switched back on, the same 99c bid is sold
+  const s3 = { live: liveDetails(24, 17, 4, "10:00"), buf: [0.7, 0.72] };
+  globalThis.fetch = liveFetch(s3);
+  const env3 = await setup({ ...NEW_DEFAULTS, SPORTS_TAKE_PROFIT: "value:0.03,gain:0.85,lock:0.98", SPORTS_INPLAY_EXITS: "true" });
+  await runAutoTrading(env3, LIVE_NOW);
+  await runAutoTrading(env3, LIVE_NOW + 6e4);
+  s3.buf = [0.99, 1];
+  await runAutoTrading(env3, LIVE_NOW + 2 * 6e4);
+  assert.equal(env3.DB._db.prepare(`SELECT status FROM sports_orders`).get().status, "EXITED");
+});
+
+test("in-play cricket is off by default: skipped without reading its live feed", async () => {
+  const CEV = "KXODIMATCH-26DEC090300INDAUS", calls = [];
+  globalThis.fetch = async (input) => {
+    const url = String(input); calls.push(url);
+    const ok = (b) => new Response(JSON.stringify(b), { status: 200 });
+    const mk = (code, team) => ({ event_ticker: CEV, ticker: `${CEV}-${code}`, yes_sub_title: team, status: "active", yes_bid_dollars: "0.5000", yes_ask_dollars: "0.5100" });
+    if (url.includes("/markets?series_ticker=KXODIMATCH")) return ok({ markets: [mk("IND", "India"), mk("AUS", "Australia")], cursor: "" });
+    return new Response("{}", { status: 404 });
+  };
+  const env = { DB: fakeD1(), SPORTS_TRADING_ENABLED: "true", SPORTS_MAP: "cricket_odi:KXODIMATCH" };
+  await ensureSchema(env);
+  const config = configFromEnv(env);
+  const listings = [{ sport: config.sports[0], markets: (await (await fetch("https://x/markets?series_ticker=KXODIMATCH")).json()).markets }];
+  const s = await inplayScan(env, config, listings, null, async (k, a, load) => load(), Date.parse("2026-12-09T08:00:00Z"));
+  assert.equal(s.rejected.cricketOff, 1);
   assert.equal(calls.filter((u) => u.includes("milestone")).length, 0);
 });

@@ -19,7 +19,9 @@ import { feePerContract } from "../src/util.js";
 
 const args = Object.fromEntries(process.argv.slice(2).reduce((a, x, i, all) => (x.startsWith("--") ? [...a, [x.slice(2), all[i + 1]]] : a), []));
 const GAMES = Number(args.games || 500);
-const DELAY_MS = Number(args.delay || 0) * 1e3; // look-ahead check: only use plays at least this many seconds old
+const DELAY_MS = Number(args.delay || 0) * 1e3;
+// NBA/NFL only (margin model): weight of the model vs the market mid (1 = model alone), and a lower price cap
+const WEIGHT = Number(args.weight ?? 1), MARGIN_MAX_PRICE = Number(args.marginMaxPrice ?? 0.9); // look-ahead check: only use plays at least this many seconds old
 const CACHE = args.cache || "/tmp/kalshi-bt-cache";
 const MIX = Object.fromEntries(String(args.mix || "NBA:250,NHL:200,NFL:50").split(",").map((x) => x.split(":")).map(([k, v]) => [k, Number(v)]));
 mkdirSync(CACHE, { recursive: true });
@@ -151,15 +153,18 @@ async function replayGame(sport, ev) {
     if (!state || state.ot) { prev = null; continue; }
     const probs = modelProbs(state, sides, prior, 1);
     if (!probs) { prev = null; continue; }
-    const q = probs[sides.home], mid = (c.yb + c.ya) / 2, lead = state.home - state.away;
-    obs.push({ model: q, market: mid, y: homeWon });
+    const raw = probs[sides.home], mid = (c.yb + c.ya) / 2, lead = state.home - state.away;
+    const margin = SPORT_MODELS[SPORTS[sport].type].kind === "margin";
+    const q = margin ? WEIGHT * raw + (1 - WEIGHT) * mid : raw;
+    const maxPrice = margin ? Math.min(RULES.maxPrice, MARGIN_MAX_PRICE) : RULES.maxPrice;
+    obs.push({ model: raw, market: mid, y: homeWon });
     const cur = { model: q, mid, lead };
     if (state.secsLeft >= RULES.minSecsLeft && bets.length < RULES.maxBets && c.t - lastBet >= RULES.cooldownMs && c.ya - c.yb <= RULES.maxSpread + 1e-9) {
       let best = null;
       for (const direction of ["yes", "no"]) {
         const p = direction === "yes" ? q : 1 - q;
         const ask = direction === "yes" ? c.ya : 1 - c.yb;
-        if (p < RULES.minProb || ask < RULES.minPrice - 1e-9 || ask > RULES.maxPrice + 1e-9) continue;
+        if (p < RULES.minProb || ask < RULES.minPrice - 1e-9 || ask > maxPrice + 1e-9) continue;
         const gap = p - ask, edge = gap - feePerContract(ask, 100, RULES.feeRate);
         if (edge < RULES.minEdge || gap > RULES.maxDisagreement + 1e-9) continue;
         const sideLead = direction === "yes" ? lead : -lead;
@@ -232,7 +237,7 @@ for (const [sport, want] of Object.entries(MIX)) {
   }
   if (games.length >= GAMES) break;
 }
-const out = { rules: RULES, delaySeconds: DELAY_MS / 1e3, ...report(games), skipped: skips,
+const out = { rules: RULES, delaySeconds: DELAY_MS / 1e3, weightNbaNfl: WEIGHT, maxPriceNbaNfl: MARGIN_MAX_PRICE, ...report(games), skipped: skips,
   sampleBets: games.flatMap((g) => g.bets.map((b) => ({ event: g.event, ...b, t: new Date(b.t).toISOString() }))).slice(0, 40) };
 if (args.out) writeFileSync(args.out, JSON.stringify({ ...out, games: games.map(({ obs, ...g }) => g) }, null, 1));
 console.log(JSON.stringify(out, null, 1));

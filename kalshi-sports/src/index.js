@@ -179,7 +179,7 @@ export async function runAutoTrading(env, now = Date.now()) {
       for (const signal of inplay.signals) {
         if (attempted >= config.maxOrdersPerRun) break;
         const ipConfig = { ...config, betDollars: Math.min(config.inplayBetDollars, config.maxBetDollars), minEdge: signal.min_edge ?? config.inplayMinEdge,
-          maxPriceCents: config.inplayMaxPriceCents, makerFirst: false, feeRate: signal.fee_rate ?? config.feeRate };
+          maxPriceCents: signal.max_price_cents ?? config.inplayMaxPriceCents, makerFirst: false, feeRate: signal.fee_rate ?? config.feeRate };
         const size = await sizeNextTrade(env, ipConfig, signal);
         if (size.wait) { orders.push({ captureId: signal.capture_id, status: "WAITING_FOR_LAST_RESULT", reason: size.reason }); break; }
         const order = await executeSignal(env, { ...ipConfig, contracts: size.contracts }, signal, now);
